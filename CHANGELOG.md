@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026.1128.175
+
+**A warning for cut-off HEIC pictures, and a move to Python 3.15**
+
+### Added
+- Warn when an imported HEIC or HEIF picture is cut off.
+
+### Changed
+- Run the engine on Python 3.15.
+- Read HEIC pictures with a maintained library that cannot write them.
+
+### Security
+- Update two Rust libraries that had security advisories.
+
 ## 2026.1118.174
 
 **Move to New Window asks first, and drawing tools work in Rotate View**
