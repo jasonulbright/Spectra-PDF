@@ -61,7 +61,7 @@ export function buttonTags(text: string): ButtonTag[] {
     }
     if (i >= text.length) return found;
     const after = text.slice(i + 1).replace(/^\s+/, '');
-    let first = '';
+    let first: string;
     if (after.startsWith('<svg')) first = '<svg';
     else if (after.startsWith('<Icon')) first = '<Icon';
     else {
