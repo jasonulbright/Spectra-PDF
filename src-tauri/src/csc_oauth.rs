@@ -29,7 +29,7 @@
 //! engine. Splitting it that way means the code and the verifier never sit in
 //! the same process until the token request itself.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -176,6 +176,38 @@ fn done_page() -> Vec<u8> {
 /// How often the accept loop wakes to re-check the deadline.
 const ACCEPT_POLL: Duration = Duration::from_millis(100);
 
+/// The first line a connection sends, at most `MAX_REQUEST_LINE` bytes, read
+/// within one `budget`. A socket timeout alone restarts with every byte, so a
+/// peer that trickles bytes would hold the listener past the sign-in deadline.
+fn read_request_line(stream: &mut TcpStream, budget: Duration) -> std::io::Result<String> {
+    let end = Instant::now() + budget;
+    let mut buffer = vec![0u8; MAX_REQUEST_LINE as usize];
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        let read = match stream.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let newline = buffer[filled..filled + read]
+            .iter()
+            .position(|byte| *byte == b'\n');
+        if let Some(at) = newline {
+            filled += at + 1;
+            break;
+        }
+        filled += read;
+    }
+    buffer.truncate(filled);
+    String::from_utf8(buffer).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
+}
+
 /// Read the redirect off one accepted connection.
 ///
 /// Only the request LINE is read: the code is in it, and a body is neither
@@ -188,17 +220,8 @@ fn read_code(
     state: &str,
     read_timeout: Duration,
 ) -> Result<Option<String>, String> {
-    stream
-        .set_read_timeout(Some(read_timeout))
-        .map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let bytes_read = match reader
-        .by_ref()
-        .take(MAX_REQUEST_LINE)
-        .read_line(&mut line)
-    {
-        Ok(n) => n,
+    let line = match read_request_line(stream, read_timeout) {
+        Ok(line) => line,
         Err(_) => {
             // A local process can connect to the loopback port before the
             // browser and then stall or send a malformed request. That
@@ -208,7 +231,7 @@ fn read_code(
             return Ok(None);
         }
     };
-    if bytes_read == 0 || !line.ends_with('\n') {
+    if !line.ends_with('\n') {
         let _ = stream.write_all(&done_page());
         return Ok(None);
     }
@@ -548,8 +571,47 @@ mod tests {
         let code = wait_for_code_with_read_timeout(
             &listener,
             "the-state",
-            Instant::now() + Duration::from_secs(2),
-            Duration::from_millis(50),
+            Instant::now() + Duration::from_secs(20),
+            // Long enough that a busy machine's pause before the valid write
+            // does not discard the valid connection.
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(code, "the-code");
+    }
+
+    #[test]
+    fn a_trickling_request_cannot_hold_the_listener() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (connected, first_in_line) = std::sync::mpsc::channel();
+        // One byte every 50 ms for at least 12 s: each read succeeds, and the
+        // line never ends.
+        std::thread::spawn(move || {
+            let mut trickle = TcpStream::connect(address).unwrap();
+            connected.send(()).unwrap();
+            for _ in 0..240 {
+                if trickle.write_all(b"a").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        first_in_line.recv().unwrap();
+        std::thread::spawn(move || {
+            let mut valid = TcpStream::connect(address).unwrap();
+            valid
+                .write_all(b"GET /callback?code=the-code&state=the-state HTTP/1.1\r\n\r\n")
+                .unwrap();
+            let mut sink = Vec::new();
+            let _ = valid.read_to_end(&mut sink);
+        });
+        let code = wait_for_code_with_read_timeout(
+            &listener,
+            "the-state",
+            Instant::now() + Duration::from_secs(8),
+            Duration::from_secs(2),
         )
         .unwrap();
         assert_eq!(code, "the-code");
