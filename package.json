@@ -1,6 +1,6 @@
 {
   "name": "spectrapdf",
-  "version": "2026.1128.175",
+  "version": "2026.1129.175",
   "description": "Open-source PDF workbench for Windows",
   "scripts": {
     "dev": "cargo tauri dev --config src-tauri/tauri.dev.conf.json",
