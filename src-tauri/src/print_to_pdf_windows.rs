@@ -1569,6 +1569,7 @@ pub(super) fn reclaim_staging(staging: &Path, ledger: &Path) -> usize {
 mod spooler {
     use std::ffi::c_void;
     use std::io::Write;
+    use std::ptr::NonNull;
 
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
@@ -1683,6 +1684,27 @@ mod spooler {
         Ok(values)
     }
 
+    /// The entry at `index` of `dacl` when it is an allow or deny entry whose
+    /// declared size holds that layout; `None` for every other entry.
+    ///
+    /// # Safety
+    /// `dacl` points to a valid ACL that outlives the returned reference.
+    unsafe fn allow_or_deny_ace<'a>(dacl: *const ACL, index: u32) -> Option<&'a ACCESS_ALLOWED_ACE> {
+        let mut out: *mut c_void = std::ptr::null_mut();
+        GetAce(dacl, index, &mut out).ok()?;
+        let ace = NonNull::new(out)?;
+        let header = ace.cast::<ACE_HEADER>().as_ref();
+        if !holds_allow_or_deny_layout(header) {
+            return None;
+        }
+        Some(ace.cast::<ACCESS_ALLOWED_ACE>().as_ref())
+    }
+
+    pub(super) fn holds_allow_or_deny_layout(header: &ACE_HEADER) -> bool {
+        (header.AceType == ACCESS_ALLOWED_ACE_TYPE || header.AceType == ACCESS_DENIED_ACE_TYPE)
+            && usize::from(header.AceSize) >= std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+    }
+
     /// Every allow and deny entry of `sd`'s DACL; `None` for a NULL DACL,
     /// which grants everyone everything.
     ///
@@ -1712,16 +1734,10 @@ mod spooler {
         .map_err(|e| e.to_string())?;
         let mut entries = Vec::new();
         for index in 0..info.AceCount {
-            let mut ace: *mut c_void = std::ptr::null_mut();
-            if GetAce(dacl, index, &mut ace).is_err() || ace.is_null() {
+            let Some(body) = allow_or_deny_ace(dacl, index) else {
                 continue;
-            }
-            let header = &*(ace as *const ACE_HEADER);
-            if header.AceType != ACCESS_ALLOWED_ACE_TYPE && header.AceType != ACCESS_DENIED_ACE_TYPE
-            {
-                continue;
-            }
-            let body = &*(ace as *const ACCESS_ALLOWED_ACE);
+            };
+            let header = body.Header;
             let sid = PSID(std::ptr::addr_of!(body.SidStart) as *mut c_void);
             let mut sid_text = PWSTR::null();
             if ConvertSidToStringSidW(sid, &mut sid_text).is_err() {
@@ -2067,7 +2083,7 @@ mod spooler {
 }
 
 #[cfg(test)]
-use spooler::{dacl_entries, print_grantees, AceEntry};
+use spooler::{dacl_entries, holds_allow_or_deny_layout, print_grantees, AceEntry};
 use spooler::{Watcher, WinSpooler};
 
 // ── the receiver ───────────────────────────────────────────────────────────
@@ -3664,6 +3680,25 @@ mod tests {
             grantees_of("O:SYG:SYD:NO_ACCESS_CONTROL"),
             vec!["S-1-1-0".to_string()]
         );
+    }
+
+    #[test]
+    fn only_a_full_size_allow_or_deny_entry_is_read() {
+        use windows::Win32::Security::{ACCESS_ALLOWED_ACE, ACE_HEADER};
+        let full = std::mem::size_of::<ACCESS_ALLOWED_ACE>() as u16;
+        let header = |kind: u8, size: u16| ACE_HEADER {
+            AceType: kind,
+            AceFlags: 0,
+            AceSize: size,
+        };
+        for kind in [0, 1] {
+            assert!(holds_allow_or_deny_layout(&header(kind, full)));
+            assert!(holds_allow_or_deny_layout(&header(kind, full + 16)));
+            assert!(!holds_allow_or_deny_layout(&header(kind, full - 1)));
+            assert!(!holds_allow_or_deny_layout(&header(kind, 4)));
+        }
+        // An audit entry shares the layout but grants nothing.
+        assert!(!holds_allow_or_deny_layout(&header(2, full)));
     }
 
     #[test]
