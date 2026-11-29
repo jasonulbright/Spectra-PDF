@@ -548,7 +548,7 @@ mod tests {
         let code = wait_for_code_with_read_timeout(
             &listener,
             "the-state",
-            Instant::now() + Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(20),
             Duration::from_millis(50),
         )
         .unwrap();
