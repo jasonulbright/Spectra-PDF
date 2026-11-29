@@ -8,7 +8,7 @@
 - Warn when an imported HEIC or HEIF picture is cut off.
 
 ### Changed
-- Run on Python 3.15 and read HEIC pictures with a decode-only library.
+- Run on Python 3.15.
 
 ### Security
 - Fix a weakness in the login step for cloud services.
