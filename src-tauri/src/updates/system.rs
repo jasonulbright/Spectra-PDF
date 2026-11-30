@@ -97,6 +97,13 @@ pub fn installer_arguments(instdir: &Path) -> Vec<String> {
     ]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EstimatedSizeRetryRecord {
+    version: String,
+    size_kib: u32,
+}
+
 #[cfg(windows)]
 const SDDL_ROOT: &str = "O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;AU)";
 #[cfg(windows)]
@@ -162,6 +169,10 @@ impl MachineLayout {
     /// uninstall while they mutate the installed copy.
     pub fn maintenance_lock(&self) -> PathBuf {
         self.system.join("maintenance.lock")
+    }
+
+    fn estimated_size_retry(&self) -> PathBuf {
+        self.results.join("estimated-size-retry.json")
     }
 
     /// Serializes stage-one copies and launches without moving a folder that a
@@ -1108,6 +1119,13 @@ pub use win::{
 #[cfg(windows)]
 pub fn machine_layout() -> Result<MachineLayout, String> {
     Ok(MachineLayout::under(&program_data()?))
+}
+
+#[cfg(windows)]
+pub fn retry_size_registration_on_launch() {
+    if machine_layout().is_ok_and(|layout| layout.estimated_size_retry().is_file()) {
+        let _ = run_task();
+    }
 }
 
 #[cfg(windows)]
@@ -2190,6 +2208,9 @@ fn prune(layout: &MachineLayout, pairs: &[String]) {
     if let Ok(entries) = fs::read_dir(&layout.results) {
         for entry in entries.flatten() {
             let path = entry.path();
+            if path.file_name().is_some_and(|name| name == "estimated-size-retry.json") {
+                continue;
+            }
             if older_than(&path, Duration::from_secs(30 * 24 * 3600)) {
                 let _ = fs::remove_file(&path);
             }
@@ -2270,7 +2291,8 @@ pub fn stage1() -> i32 {
         };
         let prepare_only = !prepare_request_ids(&inbox_names(&layout)).is_empty();
         let recovery_pending = instdir.join(super::portable_update::UPDATE_DIR).join("swap.json").exists()
-            || layout.system.join(trial::JOB_RECORD).exists();
+            || layout.system.join(trial::JOB_RECORD).exists()
+            || layout.estimated_size_retry().exists();
         let apply_pending = !apply_request_ids(&inbox_names(&layout)).is_empty();
         if !stage1_should_launch(policy_disabled(), prepare_only, recovery_pending, apply_pending) {
             let pairs = inbox_pairs(&inbox_names(&layout));
@@ -2469,6 +2491,7 @@ pub fn stage2(instdir: &Path, prepare_only: bool, stage1_pid: Option<u32>) -> i3
         return EXIT_FAILED;
     }
     let app_layout = super::portable_update::Layout::new(instdir);
+    retry_estimated_size_registration(&layout);
     if app_layout.swap_record.exists() || layout.system.join(trial::JOB_RECORD).exists() {
         if let Some(pid) = stage1_pid {
             if !proc::wait_for_exit(pid, Duration::from_secs(2)) { return EXIT_FAILED; }
@@ -2687,6 +2710,75 @@ fn update_uninstall_display_version(_version: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(all(windows, not(test)))]
+fn update_uninstall_estimated_size(size_kib: u32) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE,
+        KEY_WOW64_64KEY, REG_DWORD,
+    };
+
+    let key_name: Vec<u16> = std::ffi::OsStr::new(
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF",
+    ).encode_wide().chain(Some(0)).collect();
+    let value_name: Vec<u16> = "EstimatedSize".encode_utf16().chain(Some(0)).collect();
+    let bytes = size_kib.to_le_bytes();
+    let mut key = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key_name.as_ptr()),
+            None,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if opened != ERROR_SUCCESS {
+        if opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND {
+            return Ok(());
+        }
+        return Err(format!("Cannot open the Spectra PDF uninstall registration: {opened:?}"));
+    }
+    let written = unsafe { RegSetValueExW(key, PCWSTR(value_name.as_ptr()), None, REG_DWORD, Some(&bytes)) };
+    let closed = unsafe { RegCloseKey(key) };
+    if written != ERROR_SUCCESS {
+        return Err(format!("Cannot update the installed size: {written:?}"));
+    }
+    if closed != ERROR_SUCCESS {
+        return Err(format!("Cannot close the Spectra PDF uninstall registration: {closed:?}"));
+    }
+    Ok(())
+}
+
+#[cfg(all(windows, test))]
+fn update_uninstall_estimated_size(_size_kib: u32) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn retry_estimated_size_registration(layout: &MachineLayout) {
+    let Some(record) = super::portable_update::read_json::<EstimatedSizeRetryRecord>(
+        &layout.estimated_size_retry(),
+    ) else { return; };
+    let Some(version) = Version::parse(&record.version) else {
+        eprintln!("[update] installed size retry record has an invalid version");
+        return;
+    };
+    match Version::running().cmp(&version) {
+        std::cmp::Ordering::Less => return,
+        std::cmp::Ordering::Greater => {
+            // A later full or staged update owns the current registration.
+            let _ = fs::remove_file(layout.estimated_size_retry());
+        }
+        std::cmp::Ordering::Equal => match update_uninstall_estimated_size(record.size_kib) {
+            Ok(()) => { let _ = fs::remove_file(layout.estimated_size_retry()); }
+            Err(error) => eprintln!("[update] installed size registration retry failed: {error}"),
+        },
+    }
+}
+
 #[cfg(windows)]
 fn finish_trial(
     layout: &MachineLayout,
@@ -2695,6 +2787,8 @@ fn finish_trial(
     usable_at_ms: Option<u64>,
 ) -> Result<(), String> {
     if !trial::is_committed(record) { return Err("The update trial did not finish".into()); }
+    let stage_record: Option<super::installed_stage::InstalledStageRecord> =
+        super::portable_update::read_json(&app_layout.staged_record);
     if app_layout.swap_record.exists() {
         let swap: super::portable_update::SwapRecord = super::portable_update::read_json(&app_layout.swap_record)
             .ok_or("The protected trial swap cannot be read")?;
@@ -2708,6 +2802,22 @@ fn finish_trial(
     // version after a staged swap. The trial journal remains until this
     // idempotent repair and the terminal result are durable.
     update_uninstall_display_version(&record.version)?;
+    if let Some(stage_record) = stage_record.filter(|stage| {
+        stage.run_id == record.run_id && stage.version == record.version
+    }) {
+        if let Some(size_kib) = stage_record.estimated_size_kib {
+            let retry = EstimatedSizeRetryRecord { version: record.version.clone(), size_kib };
+            match update_uninstall_estimated_size(size_kib) {
+                Ok(()) => { let _ = fs::remove_file(layout.estimated_size_retry()); }
+                Err(error) => {
+                    eprintln!("[update] installed size registration will retry: {error}");
+                    if let Err(write_error) = super::portable_update::write_json(&layout.estimated_size_retry(), &retry) {
+                        eprintln!("[update] cannot save installed size retry record: {write_error}");
+                    }
+                }
+            }
+        }
+    }
     super::portable_update::write_json(&app_layout.last_apply, &LastApply {
         run_id: record.run_id.clone(), outcome: Outcome::Installed, version: record.version.clone(),
         from_version: Some(record.from_version.clone()),
@@ -3653,12 +3763,38 @@ mod tests {
     }
 
     #[test]
-    fn disabled_updates_still_launch_recovery_for_an_interrupted_swap() {
+    fn disabled_updates_still_launch_recovery_for_an_interrupted_swap_or_size_retry() {
         assert!(!stage1_should_launch(true, false, false, false));
         assert!(stage1_should_launch(true, false, true, false));
         assert!(stage1_should_launch(true, true, false, false));
         assert!(stage1_should_launch(true, false, false, true));
         assert!(stage1_should_launch(false, false, false, false));
+        let source = include_str!("system.rs").replace("\r\n", "\n");
+        let stage1 = &source[source.find("pub fn stage1()").unwrap()..];
+        assert!(stage1[..stage1.find("if !stage1_should_launch").unwrap()]
+            .contains("layout.estimated_size_retry().exists()"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pruning_old_results_keeps_an_aged_size_retry_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = MachineLayout::under(temp.path());
+        fs::create_dir_all(&layout.results).unwrap();
+        let marker = layout.estimated_size_retry();
+        let stale_result = layout.results.join(format!("{}.json", id(1)));
+        fs::write(&marker, b"retry").unwrap();
+        fs::write(&stale_result, b"old result").unwrap();
+        let past = SystemTime::now() - std::time::Duration::from_secs(31 * 24 * 3600);
+        for path in [&marker, &stale_result] {
+            fs::OpenOptions::new().write(true).open(path).unwrap()
+                .set_times(fs::FileTimes::new().set_modified(past)).unwrap();
+        }
+
+        prune(&layout, &[]);
+
+        assert!(marker.exists(), "a failed registration remains retryable after pruning");
+        assert!(!stale_result.exists(), "ordinary aged run results are still removed");
     }
 
     #[test]
@@ -3775,7 +3911,7 @@ mod tests {
         fs::write(app_layout.backup.join("engine/payload.bin"), b"old").unwrap();
         let run_id = id(7);
         super::super::portable_update::write_json(&app_layout.staged_record, &super::super::installed_stage::InstalledStageRecord {
-            run_id: run_id.clone(), version: "2026.1129.177".into(), from_version: "2026.1129.176".into(), automatic: true,
+            run_id: run_id.clone(), version: "2026.1129.177".into(), from_version: "2026.1129.176".into(), automatic: true, estimated_size_kib: None,
         }).unwrap();
         super::super::portable_update::write_json(&app_layout.swap_record, &super::super::portable_update::SwapRecord {
             version: "2026.1129.177".into(), created_at_ms: now_millis(), trial_run_id: Some(run_id.clone()), helper_pid: 1234, helper_started: 1,
@@ -3828,7 +3964,7 @@ mod tests {
             helper_pid: 1, helper_started: 1, names: vec![MAIN_EXE.into()], rolling_back: false,
         }).unwrap();
         super::super::portable_update::write_json(&app.staged_record, &super::super::installed_stage::InstalledStageRecord {
-            run_id: run_id.clone(), version: version.into(), from_version: "2026.1129.176".into(), automatic: true,
+            run_id: run_id.clone(), version: version.into(), from_version: "2026.1129.176".into(), automatic: true, estimated_size_kib: None,
         }).unwrap();
         let record = trial::JobRecord { run_id: run_id.clone(), version: version.into(),
             from_version: "2026.1129.176".into(), job_id: id(5), phase: trial::Phase::Usable, candidate: Some(candidate_identity),
@@ -3895,7 +4031,7 @@ mod tests {
         let registration = finish.find("update_uninstall_display_version(&record.version)").unwrap();
         let result = finish.find("write_json(&layout.result_path(&record.run_id)").unwrap();
         assert!(registration < result,
-            "the installed version registration is repaired before the update is reported complete");
+            "the installed registration is repaired before the update is reported complete");
     }
 
     #[test]

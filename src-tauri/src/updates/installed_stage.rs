@@ -43,6 +43,8 @@ pub struct InstalledStageRecord {
     pub from_version: String,
     #[serde(default = "super::automatic_by_default")]
     pub automatic: bool,
+    #[serde(default)]
+    pub estimated_size_kib: Option<u32>,
 }
 
 impl Inventory {
@@ -214,6 +216,7 @@ pub fn prepare_package(
             return Err("The new payload does not carry every top-level folder in the installed payload".to_string());
         }
         copy_verified_uninstaller(uninstaller, uninstaller_signature_text, &layout.staging, new_version, key)?;
+        let estimated_size_kib = tree_size_kib(&layout.staging);
         check(&layout.staging, new_version)?;
         fs::rename(&layout.staging, &layout.staged)
             .map_err(|e| format!("Cannot publish the prepared update: {e}"))?;
@@ -224,6 +227,7 @@ pub fn prepare_package(
                 version: new_version.to_string(),
                 from_version: current_version.to_string(),
                 automatic,
+                estimated_size_kib,
             },
         ) {
             let _ = fs::remove_dir_all(&layout.staged);
@@ -235,6 +239,29 @@ pub fn prepare_package(
         let _ = fs::remove_dir_all(&layout.staging);
     }
     result
+}
+
+fn tree_size_kib(root: &Path) -> Option<u32> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut bytes = 0u64;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).ok()? {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            if metadata.file_type().is_symlink() {
+                return None;
+            }
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() {
+                bytes = bytes.checked_add(metadata.len())?;
+            } else {
+                return None;
+            }
+        }
+    }
+    u32::try_from(bytes / 1024).ok()
 }
 
 /// Starts the prepared executable in its non-mutating validation mode. A
@@ -433,6 +460,18 @@ mod tests {
             panic!("could not create symlink fixture: {error}");
         }
         assert!(validate_install_tree(root).unwrap_err().contains("link"));
+    }
+
+    #[test]
+    fn prepared_install_size_excludes_the_rollback_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(temp.path());
+        fs::create_dir_all(&layout.staging).unwrap();
+        fs::create_dir_all(&layout.backup).unwrap();
+        fs::write(layout.staging.join(MAIN_EXE), vec![0; 1_023]).unwrap();
+        fs::write(layout.staging.join("uninstall.exe"), vec![0; 1_026]).unwrap();
+        fs::write(layout.backup.join(MAIN_EXE), vec![0; 64 * 1024]).unwrap();
+        assert_eq!(tree_size_kib(&layout.staging), Some(2));
     }
 
     #[test]

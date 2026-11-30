@@ -40,7 +40,7 @@ export function fenceTrialStorage(storage: TrialStorage): TrialStorageFence {
     }
   } catch (error) {
     for (const restoreMethod of restore.reverse()) restoreMethod();
-    throw new Error(`Could not fence update-trial storage writes: ${String(error)}`);
+    throw new Error(`Could not fence update-trial storage writes: ${String(error)}`, { cause: error });
   }
 
   const unpatch = () => {

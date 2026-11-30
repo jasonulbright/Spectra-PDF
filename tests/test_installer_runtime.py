@@ -59,6 +59,7 @@ def test_setup_and_uninstall_hold_the_system_update_maintenance_lease():
     postuninstall = _macro("NSIS_HOOK_POSTUNINSTALL")
     assert preinstall.index("SPECTRA_ACQUIRE_MAINTENANCE") < preinstall.index("SPECTRA_REQUIRE_APP_CLOSED")
     assert "SPECTRA_RELEASE_MAINTENANCE" in postinstall
+    assert 'Delete "$SpectraMaintenancePath\\..\\results\\estimated-size-retry.json"' in postinstall
     assert preuninstall.index("SPECTRA_ACQUIRE_MAINTENANCE") < preuninstall.index("SPECTRA_REQUIRE_APP_CLOSED")
     assert "SPECTRA_RELEASE_MAINTENANCE" in postuninstall
     acquire = _macro("SPECTRA_ACQUIRE_MAINTENANCE")

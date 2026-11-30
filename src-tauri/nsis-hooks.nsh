@@ -589,6 +589,10 @@ FunctionEnd
   ; run and writes its own.
   !insertmacro SPECTRA_WRITE_INSTALL_RECORD
 
+  ; A full installer owns the latest uninstall size registration. Remove a
+  ; retry left by a staged update so it cannot overwrite this install's value.
+  Delete "$SpectraMaintenancePath\..\results\estimated-size-retry.json"
+
   ; Context menu: "Open with Spectra PDF"
   WriteRegStr HKCR "SystemFileAssociations\.pdf\shell\SpectraPDF.Open" "" "Open with Spectra PDF"
   WriteRegStr HKCR "SystemFileAssociations\.pdf\shell\SpectraPDF.Open" "Icon" "$INSTDIR\spectrapdf.exe,0"
