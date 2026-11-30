@@ -85,6 +85,14 @@ mod imp {
         waited == WAIT_OBJECT_0
     }
 
+    pub fn terminate(pid: u32) -> bool {
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        let Ok(process) = (unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }) else { return false };
+        let result = unsafe { TerminateProcess(process, 1) }.is_ok();
+        unsafe { let _ = CloseHandle(process); }
+        result
+    }
+
     fn image_path(pid: u32) -> Option<PathBuf> {
         use windows::Win32::System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -245,6 +253,8 @@ mod imp {
     pub fn wait_for_exit(_pid: u32, _timeout: Duration) -> bool {
         false
     }
+
+    pub fn terminate(_pid: u32) -> bool { false }
 
     pub fn process_images() -> Option<Vec<ProcessImage>> {
         None

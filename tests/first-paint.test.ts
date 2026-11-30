@@ -9,6 +9,7 @@ vi.mock('../src/renderer/lib/tauri-bridge', () => ({
 
 import {
   defaultFrameEnv,
+  confirmTrialAfterUsablePing,
   HIDDEN_FRAME_MS,
   scheduleFrame,
   signalFirstPaint,
@@ -73,6 +74,24 @@ function manualEnv(opts: { hidden: boolean; framesWhileHidden: boolean }) {
 }
 
 describe('signalFirstPaint', () => {
+  it('does not commit an update trial until the interactive engine ping succeeds', async () => {
+    const steps: string[] = [];
+    await confirmTrialAfterUsablePing(
+      async () => { steps.push('trial'); return '0123456789abcdef0123456789abcdef'; },
+      async () => { steps.push('ping'); return {}; },
+      async () => { steps.push('commit'); return true; },
+    );
+    expect(steps).toEqual(['trial', 'ping', 'commit']);
+  });
+
+  it('does not ping or commit when this launch is not an update trial', async () => {
+    const ping = vi.fn();
+    const confirm = vi.fn();
+    await confirmTrialAfterUsablePing(async () => null, ping, confirm);
+    expect(ping).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
   it('waits a second frame before reporting', () => {
     const notify = vi.fn().mockResolvedValue(undefined);
     const clock = frames();

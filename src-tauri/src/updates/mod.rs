@@ -9,6 +9,7 @@
 //! preference, and the SYSTEM task reads it again before it runs anything.
 
 pub mod cli;
+pub mod installed_stage;
 pub mod portable_update;
 pub mod proc;
 pub mod source;
@@ -18,7 +19,7 @@ pub mod version;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,7 @@ pub const STATUS_EVENT: &str = "update://status";
 const MANIFEST_CAP: u64 = 1024 * 1024;
 const FREE_SPACE_MARGIN: u64 = 256 * 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+const FIRST_STAGED_INSTALLED_UPDATE: &str = "2026.1129.176";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -253,6 +255,15 @@ struct Offer {
     version: Version,
     /// The manifest's base64 signature for this container's artifact.
     signature: Option<String>,
+    /// Optional signed payload assets for the staged installed updater. Old
+    /// releases have neither key and continue through the installer path.
+    installed_package: Option<InstalledPackageOffer>,
+}
+
+#[derive(Debug, Clone)]
+struct InstalledPackageOffer {
+    portable_signature: String,
+    uninstaller_signature: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +272,11 @@ enum Staged {
         run_id: String,
         version: Version,
         installer: PathBuf,
+        automatic: bool,
+    },
+    InstalledPrepared {
+        run_id: String,
+        version: Version,
         automatic: bool,
     },
     Portable {
@@ -272,13 +288,17 @@ enum Staged {
 impl Staged {
     fn version(&self) -> Version {
         match self {
-            Staged::Installed { version, .. } | Staged::Portable { version, .. } => *version,
+            Staged::Installed { version, .. }
+            | Staged::InstalledPrepared { version, .. }
+            | Staged::Portable { version, .. } => *version,
         }
     }
 
     fn automatic(&self) -> bool {
         match self {
-            Staged::Installed { automatic, .. } | Staged::Portable { automatic, .. } => *automatic,
+            Staged::Installed { automatic, .. }
+            | Staged::InstalledPrepared { automatic, .. }
+            | Staged::Portable { automatic, .. } => *automatic,
         }
     }
 
@@ -292,7 +312,9 @@ impl Staged {
 
     fn set_automatic(&mut self, value: bool) {
         match self {
-            Staged::Installed { automatic, .. } | Staged::Portable { automatic, .. } => *automatic = value,
+            Staged::Installed { automatic, .. }
+            | Staged::InstalledPrepared { automatic, .. }
+            | Staged::Portable { automatic, .. } => *automatic = value,
         }
     }
 }
@@ -310,6 +332,13 @@ struct PendingRun {
     version: String,
     installer: PathBuf,
     #[serde(default = "automatic_by_default")]
+    automatic: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreparedOrigin {
+    run_id: String,
     automatic: bool,
 }
 
@@ -338,6 +367,11 @@ pub struct UpdateState {
     relaunch: AtomicBool,
     /// The session seal id of the quit that asked to relaunch.
     relaunch_for: Mutex<Option<u64>>,
+    /// Time of the Restart now request, used to measure first usable app.
+    relaunch_requested_at_ms: AtomicU64,
+    /// Renderer click onset for Restart now, captured before close prompts,
+    /// write drains, and the coordinated session flush.
+    restart_clicked_at_ms: AtomicU64,
     container: OnceLock<ContainerKind>,
 }
 
@@ -369,6 +403,8 @@ impl UpdateState {
             }),
             relaunch: AtomicBool::new(false),
             relaunch_for: Mutex::new(None),
+            relaunch_requested_at_ms: AtomicU64::new(0),
+            restart_clicked_at_ms: AtomicU64::new(0),
             container: OnceLock::new(),
         }
     }
@@ -379,6 +415,14 @@ impl UpdateState {
 
     fn container(&self) -> ContainerKind {
         *self.container.get_or_init(detect_container)
+    }
+
+    fn record_restart_click(&self, clicked_at_ms: u64) {
+        self.restart_clicked_at_ms.store(clicked_at_ms.max(1), Ordering::SeqCst);
+    }
+
+    fn take_restart_click(&self) -> u64 {
+        self.restart_clicked_at_ms.swap(0, Ordering::SeqCst)
     }
 
     pub fn status(&self) -> UpdateStatus {
@@ -483,9 +527,13 @@ fn newer(text: &str) -> Option<Version> {
 /// The failed record and the last-apply record of a container.
 fn failure_paths(app: &AppHandle, container: ContainerKind) -> Option<(PathBuf, PathBuf)> {
     match container {
-        ContainerKind::Installed => state_dir(app)
-            .ok()
-            .map(|state| (state.join(system::FAILED_FILE), state.join(system::LAST_APPLY_FILE))),
+        ContainerKind::Installed => {
+            let state = state_dir(app).ok()?;
+            let last = std::env::current_exe().ok()
+                .and_then(|exe| exe.parent().map(|root| Layout::new(root).last_apply))
+                .unwrap_or_else(|| state.join(system::LAST_APPLY_FILE));
+            Some((state.join(system::FAILED_FILE), last))
+        }
         ContainerKind::Portable => portable_layout().ok().map(|layout| (layout.failed, layout.last_apply)),
         ContainerKind::Unsupported => None,
     }
@@ -611,18 +659,20 @@ async fn check(app: AppHandle, automatic: bool) -> Result<Option<CheckResult>, U
         .artifact()
         .and_then(|artifact| manifest.signatures.get(artifact.manifest_key()).cloned());
     if let (Some(artifact), Some(encoded)) = (container.artifact(), signature.as_deref()) {
-        let bound = verify::signature_text(encoded)
-            .and_then(|text| verify::signature(&text))
-            .map_err(|m| UpdateError::new(FailureKind::Signature, m))
-            .and_then(|sig| {
-                verify::check_binding(&sig, &artifact.signed_name(manifest.version)).map_err(from_verify)
-            });
-        if let Err(error) = bound {
+        if let Err(error) = verify_manifest_signature(encoded, artifact, manifest.version) {
             state.fail_check(&error);
             publish(&app);
             return Err(error);
         }
     }
+    let installed_package = match installed_package_offer(&manifest, container, Version::running()) {
+        Ok(package) => package,
+        Err(error) => {
+            state.fail_check(&error);
+            publish(&app);
+            return Err(error);
+        }
+    };
     let failed = failed_version(&app, container);
     let auto = {
         let mut inner = state.lock();
@@ -639,6 +689,7 @@ async fn check(app: AppHandle, automatic: bool) -> Result<Option<CheckResult>, U
         inner.offer = Some(Offer {
             version: manifest.version,
             signature: signature.clone(),
+            installed_package,
         });
         auto_prepare_allowed(inner.policy, inner.prefs, container) && signature.is_some()
     };
@@ -656,6 +707,40 @@ async fn check(app: AppHandle, automatic: bool) -> Result<Option<CheckResult>, U
 /// that began during the check owns the state.
 fn check_may_settle(phase: Phase, working: bool) -> bool {
     phase == Phase::Checking && !working
+}
+
+fn verify_manifest_signature(encoded: &str, artifact: Artifact, version: Version) -> Result<(), UpdateError> {
+    let text = verify::signature_text(encoded).map_err(|m| UpdateError::new(FailureKind::Signature, m))?;
+    let signature = verify::signature(&text).map_err(|m| UpdateError::new(FailureKind::Signature, m))?;
+    verify::check_binding(&signature, &artifact.signed_name(version)).map_err(from_verify)
+}
+
+fn installed_package_offer(
+    manifest: &Manifest, container: ContainerKind, running: Version,
+) -> Result<Option<InstalledPackageOffer>, UpdateError> {
+    if container != ContainerKind::Installed {
+        return Ok(None);
+    }
+    let Some(uninstaller_signature) = manifest.signatures.get(Artifact::Uninstaller.manifest_key()).cloned() else {
+        // A 175 app must use the installer to migrate to the new updater. A
+        // 176+ app refuses a release missing staged-update assets instead of
+        // silently bringing back an installer that can stall Restart now.
+        if Version::parse(FIRST_STAGED_INSTALLED_UPDATE).is_some_and(|first| running >= first) {
+            return Err(UpdateError::new(
+                FailureKind::Signature,
+                "This release is missing the signed assets required for background installed updates",
+            ));
+        }
+        return Ok(None);
+    };
+    let portable_signature = manifest
+        .signatures
+        .get(Artifact::Portable.manifest_key())
+        .cloned()
+        .ok_or_else(|| UpdateError::new(FailureKind::Signature, "The release has no signed staged payload"))?;
+    verify_manifest_signature(&portable_signature, Artifact::Portable, manifest.version)?;
+    verify_manifest_signature(&uninstaller_signature, Artifact::Uninstaller, manifest.version)?;
+    Ok(Some(InstalledPackageOffer { portable_signature, uninstaller_signature }))
 }
 
 // ── Prepare ───────────────────────────────────────────────────────────────
@@ -689,6 +774,14 @@ fn persist_origin(app: &AppHandle, staged: &Staged) {
                         version: version.to_string(),
                         automatic: *automatic,
                     },
+                );
+            }
+        }
+        Staged::InstalledPrepared { run_id, automatic, .. } => {
+            if let Ok(state) = state_dir(app) {
+                let _ = portable_update::write_json(
+                    &state.join("installed-stage-origin.json"),
+                    &PreparedOrigin { run_id: run_id.clone(), automatic: *automatic },
                 );
             }
         }
@@ -849,22 +942,26 @@ struct Prepared {
 }
 
 fn prepared(offer: &Offer, artifact: Artifact) -> Result<Prepared, UpdateError> {
-    let source = source::source().map_err(UpdateError::other)?;
-    let key = verify::public_key(&source.public_key).map_err(UpdateError::other)?;
     let encoded = offer
         .signature
         .as_deref()
         .ok_or_else(|| UpdateError::other("The release carries no signature"))?;
+    prepared_signature(offer.version, encoded, artifact)
+}
+
+fn prepared_signature(version: Version, encoded: &str, artifact: Artifact) -> Result<Prepared, UpdateError> {
+    let source = source::source().map_err(UpdateError::other)?;
+    let key = verify::public_key(&source.public_key).map_err(UpdateError::other)?;
     let signature_text =
         verify::signature_text(encoded).map_err(|m| UpdateError::new(FailureKind::Signature, m))?;
     let signature =
         verify::signature(&signature_text).map_err(|m| UpdateError::new(FailureKind::Signature, m))?;
-    verify::check_binding(&signature, &artifact.signed_name(offer.version)).map_err(from_verify)?;
+    verify::check_binding(&signature, &artifact.signed_name(version)).map_err(from_verify)?;
     Ok(Prepared {
         key,
         signature,
         signature_text,
-        url: source.asset_url(artifact, offer.version),
+        url: source.asset_url(artifact, version),
         origins: source.origins,
     })
 }
@@ -893,6 +990,12 @@ fn inbox_accepts(inbox: &Path, run_id: &str) -> bool {
 }
 
 async fn prepare_installed(app: &AppHandle, offer: &Offer, automatic: bool) -> Result<Staged, UpdateError> {
+    if let Some(package) = &offer.installed_package {
+        #[cfg(windows)]
+        return prepare_installed_package(app, offer.version, package, automatic).await;
+        #[cfg(not(windows))]
+        return Err(UpdateError::other("Installed staged updates are available only on Windows"));
+    }
     let artifact = Artifact::Installer;
     let p = prepared(offer, artifact)?;
     let state = state_dir(app)?;
@@ -944,6 +1047,95 @@ async fn prepare_installed(app: &AppHandle, offer: &Offer, automatic: bool) -> R
         installer,
         automatic,
     })
+}
+
+#[cfg(windows)]
+async fn prepare_installed_package(
+    app: &AppHandle,
+    version: Version,
+    package: &InstalledPackageOffer,
+    automatic: bool,
+) -> Result<Staged, UpdateError> {
+    let layout = system::machine_layout().map_err(UpdateError::other)?;
+    let run_id = system::new_run_id();
+    if !system::task_present() || !inbox_accepts(&layout.inbox, &run_id) {
+        return Err(UpdateError::other("The SYSTEM updater is unavailable; the staged update could not be prepared"));
+    }
+    let portable = prepared_signature(version, &package.portable_signature, Artifact::Portable)?;
+    let uninstaller = prepared_signature(version, &package.uninstaller_signature, Artifact::Uninstaller)?;
+    let inbox = &layout.inbox;
+    let zip_part = inbox.join(format!("{run_id}.zip.part"));
+    let zip = inbox.join(format!("{run_id}.zip"));
+    let zip_signature = inbox.join(format!("{run_id}.zip.sig"));
+    let uninstaller_part = inbox.join(format!("{run_id}.uninstall.exe.part"));
+    let uninstaller_file = inbox.join(format!("{run_id}.uninstall.exe"));
+    let uninstaller_signature = inbox.join(format!("{run_id}.uninstall.sig"));
+    let request_path = inbox.join(format!("{run_id}.prepare"));
+    let cleanup = || {
+        for path in [
+            &zip_part,
+            &zip,
+            &zip_signature,
+            &uninstaller_part,
+            &uninstaller_file,
+            &uninstaller_signature,
+            &request_path,
+        ] {
+            let _ = std::fs::remove_file(path);
+        }
+    };
+
+    let result = async {
+        download(app, &portable, Artifact::Portable, &zip_part).await?;
+        download(app, &uninstaller, Artifact::Uninstaller, &uninstaller_part).await?;
+        set_verifying(app);
+        verify::verify_file(&zip_part, &portable.signature, &portable.key, &Artifact::Portable.signed_name(version))
+            .map_err(from_verify)?;
+        verify::verify_file(
+            &uninstaller_part,
+            &uninstaller.signature,
+            &uninstaller.key,
+            &Artifact::Uninstaller.signed_name(version),
+        )
+        .map_err(from_verify)?;
+        write_synced(&zip_signature, portable.signature_text.as_bytes())?;
+        write_synced(&uninstaller_signature, uninstaller.signature_text.as_bytes())?;
+        std::fs::rename(&zip_part, &zip).map_err(|e| UpdateError::other(e.to_string()))?;
+        std::fs::rename(&uninstaller_part, &uninstaller_file).map_err(|e| UpdateError::other(e.to_string()))?;
+        portable_update::write_json(
+            &request_path,
+            &system::PrepareRequest { run_id: run_id.clone(), version: version.to_string(), automatic },
+        )
+        .map_err(UpdateError::other)?;
+        let since_ms = system::now_millis();
+        system::run_task().map_err(UpdateError::other)?;
+        match system::await_task_result(&layout, &run_id, since_ms) {
+            Some(system::Outcome::Prepared) => Ok(()),
+            Some(system::Outcome::Failed) => Err(UpdateError::other("The SYSTEM updater could not prepare this release")),
+            Some(_) => Err(UpdateError::other("The SYSTEM updater returned an unexpected preparation result")),
+            None => Err(UpdateError::other("The SYSTEM updater did not report a preparation result")),
+        }
+    }
+    .await;
+
+    if result.is_err() {
+        cleanup();
+    }
+    result?;
+    Ok(Staged::InstalledPrepared { run_id, version, automatic })
+}
+
+#[cfg(windows)]
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| UpdateError::other(e.to_string()))?;
+    use std::io::Write;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| UpdateError::other(e.to_string()))
 }
 
 async fn prepare_portable(app: &AppHandle, offer: &Offer, automatic: bool) -> Result<Staged, UpdateError> {
@@ -1011,12 +1203,52 @@ fn restore_installed(app: &AppHandle) -> Restored {
     let Ok(state) = state_dir(app) else {
         return Restored::default();
     };
-    restore_installed_in(&state)
+    let mut restored = restore_installed_in(&state);
+    let Ok(exe) = std::env::current_exe() else { return restored };
+    let Some(root) = exe.parent() else { return restored };
+    let layout = Layout::new(root);
+    if let Some(system_last) = portable_update::read_json::<LastApply>(&layout.last_apply) {
+        restored.last = Some(LastApplyStatus {
+            outcome: system_last.outcome,
+            version: system_last.version.clone(),
+        });
+        if system_last.outcome == Outcome::Failed {
+            restored.failed = Version::parse(&system_last.version);
+            let _ = settle_failed(&state.join(system::FAILED_FILE), restored.last.as_ref());
+        }
+    }
+    if restored.staged.is_some() { return restored; }
+    if layout.swap_record.exists() { return restored; }
+    let Some(mut record) = portable_update::read_json::<installed_stage::InstalledStageRecord>(&layout.staged_record) else {
+        return restored;
+    };
+    let Some(version) = Version::parse(&record.version) else { return restored };
+    if record.from_version != Version::running().to_string() {
+        let _ = std::fs::remove_dir_all(&layout.staged);
+        let _ = std::fs::remove_file(&layout.staged_record);
+        return restored;
+    }
+    if !system::is_run_id(&record.run_id) || version <= Version::running() || Some(version) == restored.failed {
+        return restored;
+    }
+    let verified = source::source().ok()
+        .and_then(|s| verify::public_key(&s.public_key).ok())
+        .is_some_and(|key| installed_stage::validate_signed_install_tree(&layout.staged, version, &key).is_ok());
+    if !verified { return restored; }
+    if let Some(origin) = portable_update::read_json::<PreparedOrigin>(&state.join("installed-stage-origin.json")) {
+        if origin.run_id == record.run_id { record.automatic = origin.automatic; }
+    }
+    restored.staged = Some(Staged::InstalledPrepared { run_id: record.run_id, version, automatic: record.automatic });
+    restored
 }
 
 /// A pending run of the failed version is removed with its installer pair,
 /// which the fallback path leaves in place after a failed install.
 fn restore_installed_in(state: &Path) -> Restored {
+    restore_installed_in_for_version(state, Version::running())
+}
+
+fn restore_installed_in_for_version(state: &Path, running: Version) -> Restored {
     let _ = std::fs::remove_dir_all(state.join("waiter"));
     let _ = std::fs::remove_dir_all(state.join("fallback"));
     let last = take_last_apply(&state.join(system::LAST_APPLY_FILE));
@@ -1027,6 +1259,13 @@ fn restore_installed_in(state: &Path) -> Restored {
         let _ = std::fs::remove_dir_all(state.join("download"));
         return Restored { last, failed, staged: None };
     };
+    if Version::parse(FIRST_STAGED_INSTALLED_UPDATE).is_some_and(|first| running >= first) {
+        let _ = std::fs::remove_file(&pending.installer);
+        let _ = std::fs::remove_file(pending.installer.with_extension("sig"));
+        let _ = std::fs::remove_file(&pending_path);
+        let _ = std::fs::remove_dir_all(state.join("download"));
+        return Restored { last, failed, staged: None };
+    }
     let version = Version::parse(&pending.version);
     let usable = system::is_run_id(&pending.run_id)
         && version.is_some_and(|v| v > Version::running() && Some(v) != failed)
@@ -1147,6 +1386,7 @@ pub fn on_exit(app: &AppHandle) {
     };
     let policy = crate::commands::machine_policy_set("DisableAutoUpdate");
     let relaunch = state.relaunch.load(Ordering::SeqCst);
+    let restart_requested_at_ms = if relaunch { state.relaunch_requested_at_ms.load(Ordering::SeqCst) } else { 0 };
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -1176,6 +1416,8 @@ pub fn on_exit(app: &AppHandle) {
                 version: version.to_string(),
                 state_dir,
                 relaunch,
+                prepared_stage: false,
+                restart_requested_at_ms,
             };
             proc::spawn_detached(&waiter, &args.to_args(), &dir)
                 .map(|_| ())
@@ -1199,6 +1441,31 @@ pub fn on_exit(app: &AppHandle) {
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             })
+        }
+        Some(Staged::InstalledPrepared { run_id, version, .. }) => {
+            let result = state_dir(app).and_then(|state_dir| {
+                let machine = system::machine_layout().map_err(UpdateError::other)?;
+                let request = machine.inbox.join(format!("{run_id}.apply"));
+                portable_update::write_json(&request, &system::ApplyRequest {
+                    run_id: run_id.clone(), version: version.to_string(),
+                    requester: system::current_requester_identity().map_err(UpdateError::other)?,
+                }).map_err(UpdateError::other)?;
+                let dir = state_dir.join("waiter").join(&run_id);
+                let waiter = copy_runner(&exe, &dir, system::WAITER_EXE).map_err(UpdateError::other)?;
+                let args = system::AwaitArgs {
+                    run_id,
+                    parent: std::process::id(),
+                    instdir: instdir.clone(),
+                    staged: request,
+                    version: version.to_string(),
+                    state_dir,
+                    relaunch,
+                    prepared_stage: true,
+                    restart_requested_at_ms,
+                };
+                proc::spawn_detached(&waiter, &args.to_args(), &dir).map(|_| ()).map_err(|e| UpdateError::other(e.to_string()))
+            }).map_err(|e| e.message);
+            result
         }
         None => Ok(()),
     };
@@ -1266,10 +1533,23 @@ pub async fn update_prepare(app: AppHandle, automatic: Option<bool>) -> Result<U
 
 /// Records that the quit sealed under `session_id` asked to relaunch into the
 /// staged update. Nothing is recorded when no update is staged.
-pub fn request_relaunch_for(app: &AppHandle, session_id: u64) {
+pub fn request_relaunch_for(app: &AppHandle, session_id: u64, requested_at_ms: u64) {
     let state = app.state::<UpdateState>();
     let staged = state.lock().staged.is_some();
     *state.relaunch_for.lock().unwrap_or_else(|p| p.into_inner()) = staged.then_some(session_id);
+    state.relaunch_requested_at_ms.store(if staged { requested_at_ms } else { 0 }, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn begin_update_restart_measurement(app: AppHandle, click_age_ms: u64) {
+    // Capture against the Windows monotonic tick clock used by SYSTEM and the
+    // candidate. The renderer supplies only how old its click event is.
+    let clicked_at_ms = system::trial_clock_ms().saturating_sub(click_age_ms);
+    app.state::<UpdateState>().record_restart_click(clicked_at_ms);
+}
+
+pub fn take_restart_click_time(app: &AppHandle) -> u64 {
+    app.state::<UpdateState>().take_restart_click()
 }
 
 /// Drops the relaunch request of a cancelled quit.
@@ -1278,6 +1558,7 @@ pub fn forget_relaunch_for(app: &AppHandle, session_id: u64) {
     let mut requested = state.relaunch_for.lock().unwrap_or_else(|p| p.into_inner());
     if *requested == Some(session_id) {
         *requested = None;
+        state.relaunch_requested_at_ms.store(0, Ordering::SeqCst);
     }
 }
 
@@ -1299,6 +1580,14 @@ pub async fn update_open_release(app: AppHandle) -> Result<(), UpdateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_click_time_is_consumed_once() {
+        let state = UpdateState::new();
+        state.record_restart_click(1234);
+        assert_eq!(state.take_restart_click(), 1234);
+        assert_eq!(state.take_restart_click(), 0);
+    }
 
     #[test]
     fn a_finished_check_settles_only_a_checking_phase() {
@@ -1407,6 +1696,29 @@ mod tests {
     }
 
     #[test]
+    fn staged_installed_updates_are_required_from_176_without_changing_175_migration() {
+        let mut signatures = BTreeMap::new();
+        signatures.insert(Artifact::Portable.manifest_key().to_string(), verify::fixtures::PORTABLE_SIG.to_string());
+        let manifest = Manifest { version: Version::parse("2026.1101.160").unwrap(), signatures: signatures.clone() };
+        assert!(installed_package_offer(&manifest, ContainerKind::Installed, Version::parse("2026.1129.175").unwrap())
+            .unwrap().is_none());
+        assert!(installed_package_offer(&manifest, ContainerKind::Portable, Version::parse("2026.1129.176").unwrap())
+            .unwrap().is_none());
+        let error = installed_package_offer(&manifest, ContainerKind::Installed, Version::parse("2026.1129.176").unwrap())
+            .unwrap_err();
+        assert_eq!(error.kind, FailureKind::Signature);
+
+        signatures.insert(Artifact::Uninstaller.manifest_key().to_string(), verify::fixtures::PORTABLE_SIG.to_string());
+        let manifest = Manifest { version: manifest.version, signatures };
+        assert_eq!(
+            installed_package_offer(&manifest, ContainerKind::Installed, Version::parse("2026.1129.176").unwrap())
+                .unwrap_err().kind,
+            FailureKind::Signature,
+            "the portable signature cannot stand in for the versioned uninstaller signature"
+        );
+    }
+
+    #[test]
     fn the_status_serializes_in_the_contract_shape() {
         let status = UpdateStatus {
             policy_disabled: false,
@@ -1500,7 +1812,7 @@ mod tests {
         assert!(aborted < armed && armed < quitting, "armed after every early return, before the exit");
         let quit = body("pub async fn request_quit(");
         assert!(quit.contains("relaunch: Option<bool>"));
-        assert!(quit.contains("crate::updates::request_relaunch_for(&app, session_id);"));
+        assert!(quit.contains("crate::updates::request_relaunch_for(&app, session_id, requested_at_ms);"));
         assert!(body("pub async fn quit_cancelled(").contains("crate::updates::forget_relaunch_for(&app, session_id);"));
         let module = include_str!("mod.rs");
         let tests = module.find("#[cfg(test)]").expect("the tests");
@@ -1551,6 +1863,7 @@ mod tests {
                 run_id: String::new(),
                 outcome,
                 version: version.to_string(),
+                from_version: None,
             },
         )
         .unwrap();
@@ -1629,13 +1942,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let installer = pending_installed(temp.path(), FAILED_V);
         last_apply(&temp.path().join(system::LAST_APPLY_FILE), Outcome::Failed, FAILED_V);
-        let first = restore_installed_in(temp.path());
+        let legacy = Version::parse("2026.1129.175").unwrap();
+        let first = restore_installed_in_for_version(temp.path(), legacy);
         assert_eq!(first.last.map(|l| l.outcome), Some(Outcome::Failed));
         assert_eq!(first.failed, Version::parse(FAILED_V));
         assert_eq!(first.staged, None);
         assert!(!installer.exists() && !installer.with_extension("sig").exists());
         assert!(!temp.path().join(system::PENDING_RUN_FILE).exists());
-        let second = restore_installed_in(temp.path());
+        let second = restore_installed_in_for_version(temp.path(), legacy);
         assert_eq!(second.last, None);
         assert_eq!(second.failed, Version::parse(FAILED_V));
     }
@@ -1645,9 +1959,23 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let installer = pending_installed(temp.path(), FAILED_V);
         last_apply(&temp.path().join(system::LAST_APPLY_FILE), Outcome::Deferred, FAILED_V);
-        let restored = restore_installed_in(temp.path());
+        let legacy = Version::parse("2026.1129.175").unwrap();
+        let restored = restore_installed_in_for_version(temp.path(), legacy);
         assert_eq!(restored.failed, None);
         assert!(matches!(restored.staged, Some(Staged::Installed { installer: ref i, .. }) if *i == installer));
+    }
+
+    #[test]
+    fn staged_update_versions_discard_queued_legacy_installers() {
+        let temp = tempfile::tempdir().unwrap();
+        let installer = pending_installed(temp.path(), NEWER_V);
+        let running = Version::parse(FIRST_STAGED_INSTALLED_UPDATE).unwrap();
+
+        let restored = restore_installed_in_for_version(temp.path(), running);
+
+        assert_eq!(restored.staged, None);
+        assert!(!installer.exists() && !installer.with_extension("sig").exists());
+        assert!(!temp.path().join(system::PENDING_RUN_FILE).exists());
     }
 
     #[test]

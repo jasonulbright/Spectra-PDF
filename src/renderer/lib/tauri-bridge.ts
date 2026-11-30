@@ -1059,6 +1059,8 @@ export const app = {
   /** This window's renderer has painted its first laid-out frame. The window
    *  is created hidden and becomes visible on this signal. */
   rendererReady: () => invoke('renderer_ready'),
+  updateTrialRunId: () => invoke<string | null>('update_trial_run_id'),
+  confirmUpdateTrial: () => invoke<boolean>('confirm_update_trial'),
   /** This window's viewport changed size; put the webview back on the client
    *  area if the two no longer describe the same rectangle. Physical pixels —
    *  the window reports its client area in those. A no-op unless they
@@ -1266,6 +1268,9 @@ export const updates = {
   prepare: (automatic = false) => invoke<void>('update_prepare', { automatic }),
   /** The release page URL is compiled into the Rust command; it takes no argument. */
   openRelease: () => invoke<void>('update_open_release'),
+  /** Capture Restart now click onset before document, window, and session flushes. */
+  beginRestartMeasurement: (clickAgeMs: number) =>
+    invoke<void>('begin_update_restart_measurement', { clickAgeMs }),
   onStatus: (callback: (status: UpdateStatus) => void): Promise<UnlistenFn> =>
     listen<UpdateStatus>('update://status', (event) => callback(event.payload)),
 };

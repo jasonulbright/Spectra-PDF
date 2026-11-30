@@ -15,17 +15,21 @@ pub const UNREGISTER_TASK: &str = "--unregister-update-task";
 pub const SYSTEM_UPDATE: &str = "--system-update";
 pub const SYSTEM_UPDATE_STAGE2: &str = "--system-update-stage2";
 pub const AWAIT_UPDATE: &str = "--await-update";
+const RECOVER_INSTALLED: &str = "--recover-installed-update";
 pub const APPLY_PORTABLE: &str = "--apply-portable-update";
 pub const SELF_CHECK: &str = "--update-self-check";
+pub const STAGE_CHECK: &str = "--update-stage-check";
 
-const MODES: [&str; 7] = [
+const MODES: [&str; 9] = [
     REGISTER_TASK,
     UNREGISTER_TASK,
     SYSTEM_UPDATE,
     SYSTEM_UPDATE_STAGE2,
     AWAIT_UPDATE,
+    RECOVER_INSTALLED,
     APPLY_PORTABLE,
     SELF_CHECK,
+    STAGE_CHECK,
 ];
 
 /// `--name value` pairs and bare `--flag`s; a repeated name is refused.
@@ -82,20 +86,32 @@ fn run(mode: &str, rest: &[String]) -> i32 {
         REGISTER_TASK if rest.is_empty() => system::register_cli(),
         UNREGISTER_TASK if rest.is_empty() => system::unregister_cli(),
         SYSTEM_UPDATE if rest.is_empty() => system::stage1(),
-        SYSTEM_UPDATE_STAGE2 => match Flags::parse(rest).and_then(|f| f.value("--instdir").map(PathBuf::from)) {
-            Some(instdir) => system::stage2(&instdir),
+        SYSTEM_UPDATE_STAGE2 => match Flags::parse(rest).and_then(|f| {
+            let instdir = PathBuf::from(f.value("--instdir")?);
+            let stage1_pid = match f.value("--stage1-pid") {
+                Some(pid) => Some(pid.parse::<u32>().ok().filter(|pid| *pid != 0)?),
+                None => None,
+            };
+            Some((instdir, f.has("--prepare-only"), stage1_pid))
+        }) {
+            Some((instdir, prepare_only, stage1_pid)) => system::stage2(&instdir, prepare_only, stage1_pid),
             None => system::EXIT_USAGE,
         },
         AWAIT_UPDATE => match system::AwaitArgs::parse(rest) {
             Some(args) => system::await_update(&args),
             None => system::EXIT_USAGE,
         },
+        RECOVER_INSTALLED => recover_installed_runner(rest),
         APPLY_PORTABLE => match HelperArgs::parse(rest) {
             Some(args) => apply_portable(&args),
             None => system::EXIT_USAGE,
         },
         SELF_CHECK => match rest {
             [version] => self_check(version),
+            _ => system::EXIT_USAGE,
+        },
+        STAGE_CHECK => match rest {
+            [version] => stage_check(version),
             _ => system::EXIT_USAGE,
         },
         _ => system::EXIT_USAGE,
@@ -116,13 +132,10 @@ fn run(_mode: &str, _rest: &[String]) -> i32 {
 /// marker the helper waits for.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn self_check(expected: &str) -> i32 {
-    if Version::parse(expected) != Some(Version::running()) {
-        return system::EXIT_FAILED;
-    }
     let Ok(dir) = crate::portable::exe_dir() else {
         return system::EXIT_FAILED;
     };
-    if !dir.join("engine").is_dir() || !dir.join("THIRD-PARTY-LICENSES.md").is_file() {
+    if !valid_payload(expected, &dir) {
         return system::EXIT_FAILED;
     }
     let layout = Layout::new(&dir);
@@ -130,6 +143,26 @@ fn self_check(expected: &str) -> i32 {
         Ok(()) => system::EXIT_OK,
         Err(_) => system::EXIT_FAILED,
     }
+}
+
+/// Checks the extracted payload without creating a marker or otherwise
+/// mutating it. SYSTEM preparation uses this before publishing a ready stage.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stage_check(expected: &str) -> i32 {
+    let Ok(dir) = crate::portable::exe_dir() else {
+        return system::EXIT_FAILED;
+    };
+    if valid_payload(expected, &dir) {
+        system::EXIT_OK
+    } else {
+        system::EXIT_FAILED
+    }
+}
+
+fn valid_payload(expected: &str, dir: &Path) -> bool {
+    Version::parse(expected) == Some(Version::running())
+        && dir.join("engine").is_dir()
+        && dir.join("THIRD-PARTY-LICENSES.md").is_file()
 }
 
 /// The arguments of `--apply-portable-update`.
@@ -202,6 +235,7 @@ fn record(layout: &Layout, outcome: Outcome, version: &str) {
             run_id: String::new(),
             outcome,
             version: version.to_string(),
+            from_version: None,
         },
     );
 }
@@ -305,8 +339,15 @@ pub enum StartDecision {
 /// `argv` is passed on when the earlier executable is started in this one's
 /// place; `command_line` and `attach_console` decide how (see [`hand_over`]).
 pub fn recover_portable_swap_at_start(argv: &[String], command_line: bool, attach_console: impl FnOnce()) -> StartDecision {
-    if !cfg!(windows) || !matches!(crate::portable::container(), Ok(crate::portable::Container::Portable)) {
+    if !cfg!(windows) {
         return StartDecision::Start;
+    }
+    match crate::portable::container() {
+        Ok(crate::portable::Container::Installed) => {
+            return recover_installed_swap_at_start(argv, command_line, attach_console);
+        }
+        Ok(crate::portable::Container::Portable) => {}
+        _ => return StartDecision::Start,
     }
     let Ok(root) = crate::portable::exe_dir() else {
         return StartDecision::Start;
@@ -323,6 +364,82 @@ pub fn recover_portable_swap_at_start(argv: &[String], command_line: bool, attac
         return decision;
     }
     hand_over(&root.join(MAIN_EXE), argv.get(1..).unwrap_or_default(), &root, command_line, attach_console)
+}
+
+fn recover_installed_swap_at_start(
+    argv: &[String], command_line: bool, _attach_console: impl FnOnce(),
+) -> StartDecision {
+    let Ok(root) = crate::portable::exe_dir() else { return StartDecision::Start; };
+    if !Layout::new(&root).swap_record.exists() { return StartDecision::Start; }
+    #[cfg(windows)]
+    {
+        if system::authorize_trial_start(&root) { return StartDecision::Start; }
+        if let Err(error) = start_installed_recovery(&root, argv, !command_line) {
+            return StartDecision::Refuse(error);
+        }
+        if command_line {
+            return StartDecision::Refuse("Spectra PDF is recovering an interrupted update. Run the command again after recovery.".into());
+        }
+        StartDecision::HandOver
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (argv, command_line);
+        StartDecision::Start
+    }
+}
+
+#[cfg(windows)]
+fn start_installed_recovery(root: &Path, argv: &[String], relaunch: bool) -> Result<(), String> {
+    let base = std::env::var_os("LOCALAPPDATA").ok_or("Cannot find the installed update recovery folder")?;
+    let dir = PathBuf::from(base).join("com.spectrapdf.app").join("updates").join("waiter")
+        .join(format!("recover-{}", system::new_run_id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let recovery = dir.join(system::WAITER_EXE);
+    std::fs::copy(root.join(MAIN_EXE), &recovery).map_err(|e| e.to_string())?;
+    let mut args = vec![
+        RECOVER_INSTALLED.into(), std::process::id().to_string(), root.to_string_lossy().into_owned(),
+        if relaunch { "gui" } else { "cli" }.into(),
+    ];
+    if relaunch { args.extend_from_slice(argv.get(1..).unwrap_or_default()); }
+    super::proc::spawn_detached(&recovery, &args, &dir).map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn recover_installed_runner(args: &[String]) -> i32 {
+    let Some((head, tail)) = args.split_at_checked(3) else { return system::EXIT_USAGE; };
+    let Ok(parent) = head[0].parse::<u32>() else { return system::EXIT_USAGE; };
+    let root = PathBuf::from(&head[1]);
+    if !root.is_absolute() || parent == 0 { return system::EXIT_USAGE; }
+    let relaunch = match head[2].as_str() {
+        "gui" => true,
+        "cli" if tail.is_empty() => false,
+        _ => return system::EXIT_USAGE,
+    };
+    let failure = || {
+        if relaunch {
+            use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+            use windows::core::w;
+            unsafe {
+                MessageBoxW(None,
+                    w!("Spectra PDF could not recover the interrupted update. Start the app again to retry."),
+                    w!("Spectra PDF"), MB_ICONERROR | MB_OK);
+            }
+        }
+        system::EXIT_FAILED
+    };
+    if !super::proc::wait_for_exit(parent, Duration::from_secs(10)) { return failure(); }
+    let layout = Layout::new(&root);
+    let deadline = std::time::Instant::now() + Duration::from_secs(35);
+    while layout.swap_record.exists() && std::time::Instant::now() < deadline {
+        if !system::stage2_running() && system::run_task().is_err() { return failure(); }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if layout.swap_record.exists() { return failure(); }
+    if relaunch && super::proc::spawn_detached(&root.join(MAIN_EXE), tail, &root).is_err() {
+        return failure();
+    }
+    system::EXIT_OK
 }
 
 /// Starts the restored executable in this one's place. A window launch starts
@@ -541,6 +658,10 @@ pub fn apply_portable(args: &HelperArgs) -> i32 {
             record(&layout, Outcome::Failed, &args.version);
             system::EXIT_FAILED
         }
+        Err(SwapError::Deferred(_)) => {
+            record(&layout, Outcome::Deferred, &args.version);
+            system::EXIT_OK
+        }
         Err(SwapError::Incomplete(e)) => {
             eprintln!("{e}");
             if !settle_after_incomplete(&layout, 20, Duration::from_millis(500), |layout| {
@@ -561,6 +682,26 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|i| i.to_string()).collect()
+    }
+
+    #[test]
+    fn staged_payload_check_is_side_effect_free_and_checks_the_expected_build() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("engine")).unwrap();
+        std::fs::write(dir.path().join("THIRD-PARTY-LICENSES.md"), "licenses").unwrap();
+        let expected = Version::running().to_string();
+        assert!(valid_payload(&expected, dir.path()));
+        assert!(!Layout::new(dir.path()).started_marker(&expected).exists());
+        assert!(!valid_payload("9999.12.999", dir.path()));
+        std::fs::remove_file(dir.path().join("THIRD-PARTY-LICENSES.md")).unwrap();
+        assert!(!valid_payload(&expected, dir.path()));
+    }
+
+    #[test]
+    fn staged_payload_check_has_a_distinct_exact_cli_mode() {
+        assert!(dispatch(&s(&["spectrapdf.exe", STAGE_CHECK, "2026.11.29.176"])).is_some());
+        assert_eq!(dispatch(&s(&["spectrapdf.exe", "--update-stage-check-extra"])), None);
+        assert!(MODES.contains(&STAGE_CHECK));
     }
 
     #[test]

@@ -62,13 +62,14 @@ def test_hook_product_key_matches_the_configured_publisher() -> None:
     assert _define("SPECTRA_LEGACY_MANU_KEY") == BS.join(["Software", legacy_manufacturer])
 
 
-def test_adoption_runs_on_every_install_path() -> None:
+def test_adoption_runs_when_the_installer_resolves_the_target() -> None:
     hooks = _hooks()
     gui = hooks.split("Function SpectraPdfGuiInit", 1)[1].split("FunctionEnd", 1)[0]
     pre = hooks.split("!macro NSIS_HOOK_PREINSTALL", 1)[1].split("!macroend", 1)[0]
     post = hooks.split("!macro NSIS_HOOK_POSTINSTALL", 1)[1].split("!macroend", 1)[0]
     assert "!insertmacro SPECTRA_ADOPT_LEGACY_INSTALL_DIR" in gui
     assert "${If} ${Silent}" in pre
+    assert "${AndIf} $UpdateMode <> 1" in pre
     assert "!insertmacro SPECTRA_ADOPT_LEGACY_INSTALL_DIR" in pre
     assert "SetOutPath $INSTDIR" in pre
     assert "!insertmacro SPECTRA_DROP_LEGACY_INSTALL_DIR" in post
@@ -96,6 +97,15 @@ def test_cli_template_keys_the_install_dir_on_the_publisher() -> None:
     assert f'!define UNINSTKEY "{uninstall}"' in template
     assert 'ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""' in template
     assert "MUI_CUSTOMFUNCTION_GUIINIT" not in template
+
+
+def test_cli_template_calls_final_admission_before_copying_the_app() -> None:
+    template = _cli_template()
+    assert '!include "utils.nsh"' in template
+    assert template.index('!include "utils.nsh"') < template.index("installer_hooks")
+    install = template.split("Section Install", 1)[1].split("SectionEnd", 1)[0]
+    assert install.index("!insertmacro NSIS_HOOK_PREINSTALL") < install.index("!insertmacro CheckIfAppIsRunning")
+    assert install.index("!insertmacro CheckIfAppIsRunning") < install.index('File "${MAINBINARYSRCPATH}"')
 
 
 def _makensis() -> Path:

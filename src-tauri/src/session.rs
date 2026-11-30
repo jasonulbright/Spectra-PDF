@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,46 @@ const MAX_SESSION_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 /// delivers hundreds of events; the in-memory record follows every one of them
 /// and the disk write waits for the gesture to end.
 const WRITE_DEBOUNCE: Duration = Duration::from_millis(600);
+
+/// Keep the saved layout intact until a staged candidate has loaded it. Native
+/// window events can arrive before the deferred launch reaches `apply_launch`.
+static UPDATE_TRIAL_RESTORE_FENCE: AtomicBool = AtomicBool::new(false);
+static UPDATE_TRIAL_RESTORE_PENDING: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+
+fn pending_restore_paths() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    UPDATE_TRIAL_RESTORE_PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn begin_update_trial_session_restore() {
+    UPDATE_TRIAL_RESTORE_FENCE.store(true, Ordering::Release);
+}
+
+pub(crate) fn finish_update_trial_session_restore(app: &AppHandle) {
+    UPDATE_TRIAL_RESTORE_FENCE.store(false, Ordering::Release);
+    schedule_write(app);
+}
+
+fn track_update_trial_restore(label: &str, paths: &[String]) {
+    if paths.is_empty() || !UPDATE_TRIAL_RESTORE_FENCE.load(Ordering::Acquire) { return; }
+    if let Ok(mut pending) = pending_restore_paths().lock() {
+        pending.entry(label.to_string()).or_default().extend(paths.iter().cloned());
+    }
+}
+
+pub(crate) fn update_trial_restore_claimed(app: &AppHandle, label: &str, path: &str) {
+    let mut became_empty = false;
+    let mut removed = false;
+    if let Ok(mut pending) = pending_restore_paths().lock() {
+        if let Some(paths) = pending.get_mut(label) {
+            let before = paths.len();
+            paths.retain(|saved| !same_path(saved, path));
+            removed = paths.len() != before;
+            if paths.is_empty() { pending.remove(label); }
+        }
+        became_empty = pending.is_empty();
+    }
+    if removed && became_empty { schedule_write(app); }
+}
 
 /// The fraction of a restored window that has to fall on some monitor for the
 /// saved position to be used. Below it the display it was saved on is gone or
@@ -906,6 +946,8 @@ fn snapshot_excluding(app: &AppHandle, gone: Option<&str>) -> Session {
             Some(known) => known.monitor.clone(),
             None => live.as_ref().map(read_monitor).unwrap_or_default(),
         };
+        let pending_restore = pending_restore_paths_for(&label);
+        let claimed = claims.write_claims(&label);
         windows.push(WindowRecord {
             label_kind: label_kind(&label),
             x: placement.rect.x,
@@ -914,7 +956,7 @@ fn snapshot_excluding(app: &AppHandle, gone: Option<&str>) -> Session {
             height: placement.rect.height,
             maximized: placement.maximized,
             monitor,
-            files: arrange(&state.order(&label), claims.write_claims(&label)),
+            files: arrange(&state.order(&label), include_pending_restore_paths(claimed, &pending_restore)),
         });
     }
     // The main window first, so a reader that wants it does not have to search.
@@ -923,6 +965,18 @@ fn snapshot_excluding(app: &AppHandle, gone: Option<&str>) -> Session {
         version: SESSION_VERSION,
         windows,
     }
+}
+
+fn pending_restore_paths_for(label: &str) -> Vec<String> {
+    if let Ok(pending) = pending_restore_paths().lock() {
+        return pending.get(label).cloned().unwrap_or_default();
+    }
+    Vec::new()
+}
+
+fn include_pending_restore_paths(mut claimed: Vec<String>, pending: &[String]) -> Vec<String> {
+    claimed.extend(pending.iter().cloned());
+    claimed
 }
 
 // ── The file ──────────────────────────────────────────────────────────────
@@ -1052,14 +1106,33 @@ fn load_from(
     Session::default()
 }
 
-fn write(app: &AppHandle, session: &Session) -> std::io::Result<()> {
-    let Some(path) = session_path(app) else {
+fn write_unless_trial_blocks(
+    blocked: bool,
+    write: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if blocked {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "no app data directory",
+            std::io::ErrorKind::PermissionDenied,
+            "the update trial has not committed",
         ));
-    };
-    write_at_preserving_unreadable(&path, session, &app.state::<UnreadableRecords>())
+    }
+    write()
+}
+
+fn write(app: &AppHandle, session: &Session) -> std::io::Result<()> {
+    write_unless_trial_blocks(
+        crate::update_trial_blocks_user_state_mutation()
+            || UPDATE_TRIAL_RESTORE_FENCE.load(Ordering::Acquire),
+        || {
+        let Some(path) = session_path(app) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no app data directory",
+            ));
+        };
+        write_at_preserving_unreadable(&path, session, &app.state::<UnreadableRecords>())
+        },
+    )
 }
 
 struct BoundedJsonBuffer {
@@ -1141,6 +1214,9 @@ fn write_now(app: &AppHandle, gone: Option<&str>) -> WriteOutcome {
 /// revision after writing so a move that arrived mid-write is not the one that
 /// never reaches disk.
 fn schedule_write(app: &AppHandle) {
+    if UPDATE_TRIAL_RESTORE_FENCE.load(Ordering::Acquire) {
+        return;
+    }
     {
         let state = app.state::<SessionState>();
         if state.sealed.load(Ordering::SeqCst) {
@@ -1412,11 +1488,13 @@ pub fn apply_launch(app: &AppHandle, restore_windows: bool, e2e: bool, show: boo
         }
     }
     if !plan.main_files.is_empty() {
+        track_update_trial_restore(MAIN_LABEL, &plan.main_files);
         app_windows::deliver_open(app, MAIN_LABEL, plan.main_files, false);
     }
     for record in plan.extra {
         let label = app.state::<WindowRegistry>().next_doc_label();
         if !record.files.is_empty() {
+            track_update_trial_restore(&label, &record.files);
             app_windows::deliver_open(app, &label, record.files.clone(), false);
         }
         // Built hidden and placed before it is shown: a window that appears
@@ -1440,7 +1518,30 @@ pub fn apply_launch(app: &AppHandle, restore_windows: bool, e2e: bool, show: boo
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::fs;
     use std::sync::{mpsc, Arc};
+
+    #[test]
+    fn snapshots_keep_unclaimed_session_restore_paths() {
+        let claimed = vec!["C:\\docs\\first.pdf".to_string()];
+        let pending = vec!["C:\\docs\\first.pdf".to_string(), "C:\\docs\\slow.pdf".to_string()];
+        let files = include_pending_restore_paths(claimed, &pending);
+        assert_eq!(arrange(&[], files), vec![
+            "C:\\docs\\first.pdf".to_string(),
+            "C:\\docs\\slow.pdf".to_string(),
+        ]);
+    }
+
+    #[test]
+    fn an_uncommitted_update_trial_cannot_replace_the_saved_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.json");
+        let original = br#"{"version":1,"windows":[{"label":"main","files":["C:\\open.pdf"]}]}"#;
+        fs::write(&path, original).unwrap();
+        let result = write_unless_trial_blocks(true, || fs::write(&path, b"candidate state"));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
 
     fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
         Rect {

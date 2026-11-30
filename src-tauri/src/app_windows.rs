@@ -14,6 +14,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
+#[cfg(windows)]
+static UPDATE_TRIAL_CONFIRMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+struct UpdateTrialConfirmGuard(bool);
+
+#[cfg(windows)]
+impl Drop for UpdateTrialConfirmGuard {
+    fn drop(&mut self) {
+        if !self.0 { UPDATE_TRIAL_CONFIRMING.store(false, Ordering::Release); }
+    }
+}
+
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -1846,6 +1859,13 @@ pub fn build_app_window(
         None => builder,
     };
     let window = builder.build()?;
+    #[cfg(windows)]
+    if crate::updates::system::trial_blocks_input() {
+        window.set_enabled(false)?;
+        if !crate::updates::system::trial_blocks_input() {
+            window.set_enabled(true)?;
+        }
+    }
     let backdrop = if wants_backdrop && apply_backdrop(&window) {
         "mica"
     } else {
@@ -1974,6 +1994,160 @@ pub async fn renderer_ready(app: AppHandle, window: tauri::WebviewWindow) {
     });
 }
 
+#[cfg(windows)]
+fn activate_update_trial_window(app: &AppHandle, main: tauri::WebviewWindow) -> Result<(), String> {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsWindowVisible, SetForegroundWindow,
+    };
+
+    let workspaces: Vec<_> = app.webview_windows().into_values()
+        .filter(|workspace| is_app_window(workspace.label()))
+        .collect();
+    let callback_windows = workspaces.clone();
+    let callback_main = main.clone();
+    let (send, receive) = mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let result = (|| -> Result<(), String> {
+            let main_hwnd = callback_main.hwnd().map_err(|error| error.to_string())?;
+            for workspace in &callback_windows {
+                let hwnd = workspace.hwnd().map_err(|error| error.to_string())?;
+                workspace.set_enabled(true).map_err(|error| error.to_string())?;
+                // Tauri queues the Windows operation. Apply it synchronously
+                // on this UI thread and verify the native state before SYSTEM
+                // can commit. This callback blocks dispatch of mouse, key,
+                // and close messages until the durable acknowledgment arrives.
+                let _ = unsafe { EnableWindow(hwnd, true) };
+                if !unsafe { IsWindowEnabled(hwnd).as_bool() } {
+                    return Err("Windows did not enable the update trial window".into());
+                }
+            }
+            callback_main.set_focus().map_err(|error| error.to_string())?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let _ = unsafe { SetForegroundWindow(main_hwnd) };
+                if unsafe {
+                    IsWindowEnabled(main_hwnd).as_bool()
+                        && IsWindowVisible(main_hwnd).as_bool()
+                        && GetForegroundWindow() == main_hwnd
+                } {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err("Windows did not activate the update trial window".into());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            crate::updates::system::report_trial_input_confirmed()?;
+            crate::updates::system::release_trial_input();
+            Ok(())
+        })();
+
+        if result.is_err() {
+            // No input is dispatched until this callback returns. Re-disable
+            // every workspace first, then tell SYSTEM to roll back.
+            for workspace in &callback_windows {
+                if let Ok(hwnd) = workspace.hwnd() {
+                    let _ = unsafe { EnableWindow(hwnd, false) };
+                }
+                let _ = workspace.set_enabled(false);
+            }
+            let _ = crate::updates::system::report_trial_input_aborted();
+        }
+        let _ = send.send(result);
+    }).map_err(|error| error.to_string())?;
+
+    receive.recv_timeout(Duration::from_secs(10))
+        .map_err(|error| format!("The update trial UI activation did not finish: {error}"))?
+}
+
+#[cfg(windows)]
+fn report_update_trial_window_ready_after_ui_turn(app: &AppHandle) -> Result<(), String> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (send, receive) = mpsc::sync_channel(1);
+    app.run_on_main_thread(move || { let _ = send.send(()); })
+        .map_err(|error| error.to_string())?;
+    receive.recv_timeout(Duration::from_secs(2))
+        .map_err(|error| format!("The activated window did not return to the UI loop: {error}"))?;
+    crate::updates::system::report_trial_window_ready()
+}
+
+/// Reports readiness after the main renderer paints and its engine answers.
+#[tauri::command]
+pub async fn confirm_update_trial(app: AppHandle, window: tauri::WebviewWindow) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        let Some(hidden) = crate::updates::system::trial_is_hidden() else { return Ok(false) };
+        if window.label() != MAIN_LABEL || (!hidden && !window.is_visible().unwrap_or(false)) {
+            return Ok(false);
+        }
+        if UPDATE_TRIAL_CONFIRMING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Ok(false);
+        }
+        let mut confirm_guard = UpdateTrialConfirmGuard(false);
+        let reply = tauri::async_runtime::spawn_blocking(crate::updates::system::report_trial_readiness)
+            .await.map_err(|error| error.to_string()).and_then(|result| result);
+        if hidden || reply != Ok(true) {
+            crate::UPDATE_TRIAL_EXITING.store(true, Ordering::SeqCst);
+            app.exit(i32::from(reply != Ok(true)));
+            if hidden { return reply.map(|_| false); }
+            return reply;
+        }
+        confirm_guard.0 = true;
+        let usable = tauri::async_runtime::spawn_blocking(crate::updates::system::report_trial_usable)
+            .await.map_err(|error| error.to_string()).and_then(|result| result);
+        if let Err(error) = usable {
+            crate::UPDATE_TRIAL_EXITING.store(true, Ordering::SeqCst);
+            app.exit(1);
+            return Err(error);
+        }
+        let input_authorized = tauri::async_runtime::spawn_blocking(crate::updates::system::report_trial_input_active)
+            .await.map_err(|error| error.to_string()).and_then(|result| result);
+        if let Err(error) = input_authorized {
+            let _ = crate::updates::system::report_trial_input_aborted();
+            crate::UPDATE_TRIAL_EXITING.store(true, Ordering::SeqCst);
+            app.exit(1);
+            return Err(error);
+        }
+        if let Err(error) = activate_update_trial_window(&app, window.clone()) {
+            // The UI-thread callback leaves the native windows disabled and
+            // input fenced if SYSTEM does not durably accept activation.
+            crate::UPDATE_TRIAL_EXITING.store(true, Ordering::SeqCst);
+            app.exit(1);
+            return Err(error);
+        }
+        if let Err(error) = report_update_trial_window_ready_after_ui_turn(&app) {
+            // Activation is already durable. Keep the app running, but omit a
+            // timing sample; the waiter must never infer a target pass from
+            // the earlier native enable/focus handshake.
+            eprintln!("[update] first-window timing signal was not recorded: {error}");
+        }
+        crate::activate_update_trial_launch(app.clone());
+        if !crate::is_e2e_mode() && crate::commands::PlatformCapabilities::current().tray_residency {
+            let _ = crate::build_tray(&app);
+        }
+        Ok(true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, window);
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn update_trial_run_id(window: tauri::WebviewWindow) -> Option<String> {
+    if window.label() != MAIN_LABEL { return None; }
+    #[cfg(windows)]
+    { crate::updates::system::trial_run_id() }
+    #[cfg(not(windows))]
+    { None }
+}
+
 /// The renderer's viewport changed size. Put the webview back on the client
 /// area if the two no longer describe the same rectangle.
 ///
@@ -2014,7 +2188,11 @@ pub async fn claim_document(
 ) -> Result<ClaimOutcome, String> {
     let path = crate::commands::canonical_path(&path);
     let state = app.state::<ClaimState>();
-    Ok(state.claim_document(&path, window.label(), mode))
+    let outcome = state.claim_document(&path, window.label(), mode);
+    if outcome.granted && mode == ClaimMode::Write {
+        crate::session::update_trial_restore_claimed(&app, window.label(), &path);
+    }
+    Ok(outcome)
 }
 
 #[tauri::command]

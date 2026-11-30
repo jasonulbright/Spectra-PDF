@@ -202,16 +202,25 @@ export const config: WebdriverIO.Config = {
     // private destination, which reads as a product defect rather than as a
     // build that omitted a flag. The command is compiled unconditionally and
     // answers what the feature did, so a `false` is a build verdict.
-    const compiled = await browser.execute(async () => {
-      const invoke = (window as unknown as {
-        __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: unknown) => Promise<unknown> };
-      }).__TAURI_INTERNALS__?.invoke;
-      if (!invoke) return 'no-ipc';
-      try {
-        return (await invoke('net_private_carveout_compiled')) === true;
-      } catch (err) {
-        return `probe-failed: ${String(err)}`;
-      }
+    let compiled: unknown = 'no-ipc';
+    await browser.waitUntil(async () => {
+      compiled = await browser.execute(async () => {
+        const invoke = (window as unknown as {
+          __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: unknown) => Promise<unknown> };
+        }).__TAURI_INTERNALS__?.invoke;
+        if (!invoke) return 'no-ipc';
+        try {
+          return (await invoke('net_private_carveout_compiled')) === true;
+        } catch (err) {
+          return `probe-failed: ${String(err)}`;
+        }
+      });
+      return compiled === true || compiled === false;
+    },
+    {
+      timeout: 10_000,
+      interval: 100,
+      timeoutMsg: `The app did not expose its E2E network-feature probe (last response: ${JSON.stringify(compiled)})`,
     });
     if (compiled !== true) {
       throw new Error(

@@ -70,6 +70,62 @@ function ConvertTo-PortableEntryName {
     return ($segments -join '/')
 }
 
+# The inventory owns its own path and detached signature. Sort paths using
+# ordinal comparison so the same inputs always produce the same bytes.
+function Get-PortablePayloadInventory {
+    param([Parameter(Mandatory)][string[]]$Names)
+
+    $inventoryNames = @('payload-files.txt', 'payload-files.txt.sig')
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $Names) {
+        if ((ConvertTo-PortableEntryName -Relative $name) -cne $name) {
+            throw "non-canonical payload inventory path: $name"
+        }
+        foreach ($reserved in $inventoryNames) {
+            if ([string]::Equals($name, $reserved, [StringComparison]::OrdinalIgnoreCase) -or
+                $name.StartsWith("$reserved/", [StringComparison]::OrdinalIgnoreCase)) {
+                throw "the installer payload uses the reserved inventory path: $name"
+            }
+        }
+        if (-not $seen.Add($name)) { throw "duplicate payload inventory path: $name" }
+    }
+    $paths = [string[]](@($Names) + $inventoryNames)
+    [Array]::Sort($paths, [StringComparer]::Ordinal)
+    return ($paths -join "`n") + "`n"
+}
+
+# Expand only the explicit file or directory mappings used by the Windows
+# bundle. The post-build check compares this result to the actual File map.
+function Get-InstalledInventoryResourceNames {
+    param(
+        [Parameter(Mandatory)][string]$TauriRoot,
+        [Parameter(Mandatory)][pscustomobject]$Resources
+    )
+    foreach ($mapping in $Resources.PSObject.Properties) {
+        if ($mapping.Name.IndexOfAny([char[]]'*?[]') -ge 0 -or $mapping.Value -isnot [string]) {
+            throw "installed inventory requires explicit resource mappings: $($mapping.Name)"
+        }
+        $target = ConvertTo-PortableEntryName -Relative $mapping.Value
+        $source = Get-Item -LiteralPath (Join-Path $TauriRoot $mapping.Name) -Force
+        if ($source.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "redirected installed inventory source: $($source.FullName)"
+        }
+        if (-not $source.PSIsContainer) {
+            $target
+            continue
+        }
+        foreach ($item in (Get-ChildItem -LiteralPath $source.FullName -Recurse -Force)) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "redirected installed inventory source: $($item.FullName)"
+            }
+            if (-not $item.PSIsContainer) {
+                $relative = $item.FullName.Substring($source.FullName.Length).TrimStart('\', '/')
+                ConvertTo-PortableEntryName -Relative "$target/$relative"
+            }
+        }
+    }
+}
+
 # SHA-256 (hex), CRC-32 and length of a stream in one pass.
 function Get-PortableStreamDigest([IO.Stream]$Stream) {
     $sha = [Security.Cryptography.SHA256]::Create()

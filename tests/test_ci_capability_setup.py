@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -209,8 +211,8 @@ def test_the_redo_publisher_takes_product_bytes_from_the_tag() -> None:
     assert "verifier" not in (ROOT / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
 
 
-#: The publishers: (workflow, job) pairs whose last step is the only one that
-#: makes a release public. Both must carry the same gates in the same order.
+#: The publishers: (workflow, job) pairs whose last step verifies the
+#: publication hold. Both must carry the same gates in the same order.
 PUBLISHER_JOBS = (("release.yml", "release"), ("release-redo.yml", "release"))
 
 #: Authenticode signing. The bundler invokes the sign script for every binary
@@ -241,7 +243,7 @@ PORTABLE_UPDATER_ENTRY_SCRIPT = "scripts/add-portable-updater-entry.ps1"
 MINISIGN_VERIFIER = "scripts/verify_minisign.py"
 
 #: Every gate that runs against the built and uploaded assets, in the order
-#: the job runs them. All of them precede the publish step. The redo carries
+#: the job runs them. All of them precede the draft hold. The redo carries
 #: one more: the legacy engine gate for a tag that predates the manifest.
 RELEASE_VERIFICATION_STEPS = {
     "release.yml": (
@@ -293,7 +295,7 @@ RELEASE_PAYLOAD_GATES = {
 }
 
 RELEASE_DRAFT_STEP = "Build, sign, and upload to a draft release"
-RELEASE_PUBLISH_STEP = "Publish the release"
+RELEASE_DRAFT_HOLD_STEP = "Keep the verified candidate as a draft for lab migration testing"
 RELEASE_VERIFY_DRAFT_STEP = "Verify the draft's assets and updater manifest"
 DRAFT_VERIFIER = "scripts/verify-release-draft.ps1"
 
@@ -335,32 +337,30 @@ def _job_steps(workflow: str, job: str) -> list[tuple[str, str]]:
 
 
 @pytest.mark.parametrize("workflow,job", PUBLISHER_JOBS)
-def test_the_publish_step_is_last_and_every_verification_precedes_it(
+def test_the_draft_hold_is_last_and_every_verification_precedes_it(
     workflow: str, job: str
 ) -> None:
-    """Assets are built and uploaded to a DRAFT; undrafting is the final step.
+    """Assets are built and uploaded to a DRAFT; the workflow keeps that hold.
 
-    A non-draft publish followed by verification leaves a public installer
-    when a gate fails. With this order a failing gate leaves a draft nobody
-    can download, and the remedy is forward-only from there.
+    All asset and signature gates run before the draft hold. A failed gate
+    leaves a draft that users and the updater cannot download.
     """
     steps = _job_steps(workflow, job)
     names = [name for name, _ in steps]
-    assert names[-1] == RELEASE_PUBLISH_STEP
-    publish = len(names) - 1
+    assert names[-1] == RELEASE_DRAFT_HOLD_STEP
+    hold = len(names) - 1
     draft = names.index(RELEASE_DRAFT_STEP)
     for gate in RELEASE_VERIFICATION_STEPS[workflow]:
-        assert draft < names.index(gate) < publish, (workflow, gate)
+        assert draft < names.index(gate) < hold, (workflow, gate)
     uploads = [i for i, name in enumerate(names) if name.startswith("Upload ")]
     assert uploads, workflow
     # Every upload lands before the read-back verification of the draft.
     verify = names.index(RELEASE_VERIFY_DRAFT_STEP)
     assert max(uploads) < verify
     assert all(draft < i for i in uploads)
-    # The read-back is a download-and-hash of every uploaded asset, and it is
-    # the last gate before the publish: a same-length wrong upload must fail
-    # here or it ships.
-    assert verify == publish - 1
+    # The read-back is a download-and-hash of every uploaded asset and must be
+    # the last gate before the draft hold.
+    assert verify == hold - 1
     text = dict(steps)[RELEASE_VERIFY_DRAFT_STEP]
     assert DRAFT_VERIFIER in text and "-ReleaseId $env:RELEASE_ID" in text
 
@@ -400,6 +400,36 @@ def test_every_publisher_signs_and_carries_the_portable_updater_entry(
 def test_the_updater_key_gate_is_mirrored_locally() -> None:
     text = (ROOT / "scripts" / "ci-parity-gates.sh").read_text(encoding="utf-8")
     assert f"{MINISIGN_VERIFIER} --public-key-from-conf src-tauri/tauri.conf.json --key-only" in text
+
+
+@pytest.mark.parametrize("workflow,job", PUBLISHER_JOBS)
+def test_installed_update_artifacts_use_the_tag_release_schema(workflow: str, job: str) -> None:
+    steps = dict(_job_steps(workflow, job))
+    inventory = "Configure the installed update inventory"
+    draft = next(name for name in steps if "tauri-apps/tauri-action@" in steps[name])
+    sign = "Sign and verify the installed update uninstaller"
+    upload = "Upload the portable zip to the draft"
+    checksum = "Upload SHA-256 checksums to the draft"
+    names = list(steps)
+    assert names.index(inventory) < names.index(draft)
+    assert "-File scripts/build-portable-zip.ps1 -WriteInstalledUpdateConfig" in steps[inventory]
+    assert "--config src-tauri/target/installed-update/tauri.conf.json" in steps[draft]
+    assert names.index(PORTABLE_UPDATER_VERIFY_STEP) < names.index(sign) < names.index(upload)
+    assert names.index(upload) < names.index(PORTABLE_UPDATER_ENTRY_STEP) < names.index(RELEASE_VERIFY_DRAFT_STEP)
+    assert "--expect-file $uninstaller.Name" in steps[sign]
+    assert "npx tauri signer sign --password= $uninstaller.FullName" in steps[sign]
+    assert "spectrapdf-$version-uninstall.exe" in steps[upload]
+    assert "spectrapdf-$version-uninstall.exe" in steps[checksum]
+    assert "-IncludeInstalledUpdateArtifacts" in steps[PORTABLE_UPDATER_ENTRY_STEP]
+    assert "-ExpectInstalledUpdateArtifacts" in steps[RELEASE_VERIFY_DRAFT_STEP]
+    if workflow == "release-redo.yml":
+        regime = steps["Select the installed update asset regime from the tag's tree"]
+        assert "git grep -q -F -e '-ExpectInstalledUpdateArtifacts' HEAD -- .github/workflows/release.yml" in regime
+        assert "if: steps.installed-update-regime.outputs.enabled == 'true'" in steps[inventory]
+        assert "steps.installed-update-regime.outputs.enabled == 'true' && '--config " in steps[draft]
+        assert "if: steps.installed-update-regime.outputs.enabled == 'true'" in steps[sign]
+        for name in (upload, checksum):
+            assert "if ($env:STAGED_UPDATE -ceq 'true')" in steps[name]
 
 
 def test_the_draft_verifier_hashes_the_bytes_github_holds() -> None:
@@ -595,26 +625,26 @@ def test_a_tag_with_a_published_release_is_refused_before_any_build(workflow: st
 
 
 @pytest.mark.parametrize("workflow,job", PUBLISHER_JOBS)
-def test_the_release_is_a_draft_until_the_publish_step(workflow: str, job: str) -> None:
+def test_the_release_remains_a_draft_after_all_release_gates(workflow: str, job: str) -> None:
     steps = dict(_job_steps(workflow, job))
     draft = steps[RELEASE_DRAFT_STEP]
     assert "uses: tauri-apps/tauri-action@v1" in draft
     assert "releaseDraft: true" in draft
     assert "id: draft" in draft
-    publish = steps[RELEASE_PUBLISH_STEP]
-    assert "-F draft=false" in publish
-    # No other step undrafts, and no upload addresses a release by tag: a
+    hold = steps[RELEASE_DRAFT_HOLD_STEP]
+    assert "-not $release.draft" in hold
+    # No step undrafts, and no upload addresses a release by tag: a
     # draft has no tag ref, so a tag-addressed upload could land on a public
     # release for the same tag.
     for name, text in steps.items():
-        if name != RELEASE_PUBLISH_STEP:
-            assert "draft=false" not in text, (workflow, name)
+        assert "draft=false" not in text, (workflow, name)
+        assert "--method PATCH" not in text, (workflow, name)
         if name.startswith("Upload "):
             assert "steps.draft.outputs.releaseId" in text, (workflow, name)
             assert "gh release upload" not in text, (workflow, name)
     verify = steps[RELEASE_VERIFY_DRAFT_STEP]
     assert "steps.draft.outputs.releaseId" in verify
-    assert "steps.draft.outputs.releaseId" in publish
+    assert "steps.draft.outputs.releaseId" in hold
 
 
 @pytest.mark.parametrize(
@@ -1220,6 +1250,7 @@ def test_the_redo_selects_a_regime_every_released_tag_can_run(index: int) -> Non
     text = (ROOT / ".github" / "workflows" / "release-redo.yml").read_text(encoding="utf-8")
     assert f"git cat-file -e HEAD:{ENGINE_MANIFEST}" in text
     regime = _redo_regime(tag)
+    installed_update = "-ExpectInstalledUpdateArtifacts" in _git("show", f"{tag}:.github/workflows/release.yml")
     steps = dict(_job_steps("release-redo.yml", "release"))
     for step in ("Engine payload manifest is current", "Engine payload matches its manifest"):
         assert "if: steps.engine-regime.outputs.regime == 'manifest'" in steps[step]
@@ -1235,6 +1266,8 @@ def test_the_redo_selects_a_regime_every_released_tag_can_run(index: int) -> Non
         if "outputs.regime ==" in cond and f"'{regime}'" not in cond:
             continue
         if "signing-regime.outputs.signed" in cond and not _redo_signs(tag):
+            continue
+        if "installed-update-regime.outputs.enabled" in cond and not installed_update:
             continue
         # A step gated on the tag carrying its script runs only for such a tag.
         if f"hashFiles('{ref}') != ''" in cond and not _tag_has(tag, ref):
@@ -1328,8 +1361,112 @@ def _github_asset_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", ".", name).strip(".")
 
 
+def _fixture_minisign_key():
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    key_id = b"test-key"
+
+    def b64(data: bytes) -> str:
+        return base64.b64encode(data).decode("ascii")
+
+    public = b64(("untrusted comment: fixture public key\n" + b64(b"Ed" + key_id + key.public_key().public_bytes_raw()) + "\n").encode())
+
+    def sign(payload: bytes, name: str) -> str:
+        signature = key.sign(payload)
+        comment = f"file:{name}"
+        fields = [
+            "untrusted comment: fixture signature",
+            b64(b"Ed" + key_id + signature),
+            f"trusted comment: {comment}",
+            b64(key.sign(signature + comment.encode("ascii"))),
+        ]
+        return b64(("\n".join(fields) + "\n").encode("ascii"))
+
+    return public, sign
+
+
+def test_portable_builder_checks_the_signed_inventory_inside_nsis(tmp_path: Path) -> None:
+    _require_shell("powershell")
+    nsis = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "NSIS"
+    compiler = next((path for path in (
+        nsis / "Bin" / "makensis.exe", nsis / "makensis.exe", Path(shutil.which("makensis.exe") or "."),
+    ) if path.is_file()), None)
+    if compiler is None:
+        pytest.skip("NSIS compiler is unavailable")
+    version = "9.9.9"
+    signed_name = f"spectrapdf-{version}-payload-files.txt"
+    public, sign = _fixture_minisign_key()
+    tauri_config = tmp_path / "tauri.json"
+    tauri_config.write_text(json.dumps({"plugins": {"updater": {"pubkey": public}}}), encoding="utf-8")
+    resources = {
+        "THIRD-PARTY-LICENSES.md": ROOT / "THIRD-PARTY-LICENSES.md",
+        "THIRD-PARTY-LICENSES-RUST.html": tmp_path / "rust-notices.html",
+        "icc/Adobe-Color-Profile-License.txt": tmp_path / "icc-license.txt",
+        "payload-files.txt": tmp_path / signed_name,
+        "payload-files.txt.sig": tmp_path / f"{signed_name}.sig",
+    }
+    names = sorted([*resources, "spectrapdf.exe"])
+    inventory = ("\n".join(names) + "\n").encode("utf-8")
+    signature = sign(inventory, signed_name).encode("ascii")
+    for name, content in (
+        ("THIRD-PARTY-LICENSES-RUST.html", b"rust notices"),
+        ("icc/Adobe-Color-Profile-License.txt", b"icc license"),
+        ("payload-files.txt", inventory),
+        ("payload-files.txt.sig", signature),
+    ):
+        resources[name].write_bytes(content)
+    app = tmp_path / "spectrapdf.exe"
+    app.write_bytes(b"fixture application")
+    installer = tmp_path / "setup.exe"
+    manifest = tmp_path / "installer.nsi"
+    lines = [
+        'Unicode true', 'Name "Portable inventory fixture"', 'RequestExecutionLevel user',
+        f'OutFile "{installer}"', 'SetCompressor /SOLID lzma',
+        '!define MAINBINARYNAME "spectrapdf"', f'!define MAINBINARYSRCPATH "{app}"',
+        f'!define VERSION "{version}"', 'Section', 'SetOutPath "$INSTDIR"', 'File "${MAINBINARYSRCPATH}"',
+    ]
+    lines.extend('File /a "/oname={}" "{}"'.format(name.replace("/", "\\"), src) for name, src in resources.items())
+    lines.extend(['WriteUninstaller "$INSTDIR\\uninstall.exe"', 'SectionEnd', 'Section "Uninstall"', 'SectionEnd'])
+    manifest.write_text("\n".join(lines), encoding="utf-8-sig")
+    built = subprocess.run([str(compiler), "/V2", "/INPUTCHARSET", "UTF8", str(manifest)], capture_output=True, text=True)
+    assert built.returncode == 0 and installer.is_file(), built.stdout + built.stderr
+
+    output = tmp_path / "portable"
+    command = [
+        "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "scripts" / "build-portable-zip.ps1"),
+        "-ProjectRoot", str(ROOT), "-Installer", str(installer), "-Manifest", str(manifest),
+        "-TauriConfig", str(tauri_config), "-OutputDirectory", str(output), "-Python", sys.executable,
+        "-IncludeInstalledUpdateArtifacts",
+    ]
+    # Let Windows PowerShell pick its own stock modules when pytest's parent
+    # is PowerShell 7 with an inherited PSModulePath.
+    shell_env = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
+    # Ignore mutable staging copies of the list and signature. The release
+    # gate must validate the bytes actually embedded by NSIS.
+    resources["payload-files.txt"].write_bytes(b"staging changed after bundle\n")
+    resources["payload-files.txt.sig"].write_bytes(b"staging changed after bundle\n")
+    staged = subprocess.run(command, capture_output=True, text=True, env=shell_env)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    with zipfile.ZipFile(output / f"spectrapdf-{version}-portable.zip") as archive:
+        assert sorted(archive.namelist()) == names
+        assert archive.read("payload-files.txt") == inventory
+        assert archive.read("payload-files.txt.sig") == signature
+    assert (output / f"spectrapdf-{version}-uninstall.exe").read_bytes().startswith(b"MZ")
+    verified = subprocess.run(command + ["-Verify", str(output / "tree.staging")], capture_output=True, text=True, env=shell_env)
+    assert verified.returncode == 0, verified.stdout + verified.stderr
+
+    # A signed list can be genuine and still be stale for the final File map.
+    lines.insert(9, f'File /a "/oname=changed.txt" "{app}"')
+    manifest.write_text("\n".join(lines), encoding="utf-8-sig")
+    refused = subprocess.run(command, capture_output=True, text=True, env=shell_env)
+    assert refused.returncode != 0
+    assert "signed installed inventory differs from the installer File map" in refused.stderr
+
+
 def _draft_fixture(
-    root: Path, version: str = "1.2.3", linux: bool = False
+    root: Path, version: str = "1.2.3", linux: bool = False,
+    installed_update: bool = False, uninstaller_signed_name: str | None = None,
 ) -> tuple[list[str], Path]:
     """A built release beside the 'downloaded' draft GitHub would serve.
 
@@ -1356,6 +1493,24 @@ def _draft_fixture(
     for path, data in files.items():
         path.write_bytes(data)
     checksummed = [bundle / installer, portable / portable_zip]
+    local_signature: dict[str, str] = {}
+    if installed_update:
+        public, sign = _fixture_minisign_key()
+
+        installer_sig = bundle / f"{installer}.sig"
+        files[installer_sig] = sign(files[bundle / installer], installer).encode("ascii")
+        installer_sig.write_bytes(files[installer_sig])
+        uninstaller = f"spectrapdf-{version}-uninstall.exe"
+        uninstaller_path = portable / uninstaller
+        files[uninstaller_path] = b"MZ uninstaller fixture"
+        uninstaller_path.write_bytes(files[uninstaller_path])
+        checksummed.append(uninstaller_path)
+        for artifact, signed_name in [
+            (portable_zip, portable_zip),
+            (uninstaller, uninstaller_signed_name or uninstaller),
+        ]:
+            local_signature[artifact] = sign(files[portable / artifact], signed_name)
+            (portable / f"{artifact}.sig").write_text(local_signature[artifact], encoding="ascii")
     uploaded_linux: list[Path] = []
     if linux:
         built = _linux_build(linux_dir, version)
@@ -1385,6 +1540,16 @@ def _draft_fixture(
         "pub_date": "2026-09-02T15:00:00.000Z",
         "platforms": {"windows-x86_64": dict(entry), "windows-x86_64-nsis": dict(entry)},
     }
+    if installed_update:
+        by_name = {a["name"]: a["id"] for a in assets}
+        for platform, artifact in [
+            ("windows-x86_64-portable", portable_zip),
+            ("windows-x86_64-uninstall", uninstaller),
+        ]:
+            manifest["platforms"][platform] = {
+                "signature": local_signature[artifact],
+                "url": f"https://api.github.com/repos/o/r/releases/assets/{by_name[_github_asset_name(artifact)]}",
+            }
     _write_manifest(downloaded, manifest, assets)
     _write_release(downloaded, {"draft": True, "tag_name": f"v{version}", "body": RELEASE_BODY})
     _require_shell("pwsh")
@@ -1398,6 +1563,8 @@ def _draft_fixture(
         added = _add_linux_entry(downloaded, linux_dir, version)
         assert added.returncode == 0, added.stdout + added.stderr
         args += ["-LinuxDir", str(linux_dir)]
+    if installed_update:
+        args += ["-ExpectPortableEntry", "-ExpectInstalledUpdateArtifacts", "-PublicKey", public, "-Python", sys.executable]
     return args, downloaded
 
 
@@ -1560,6 +1727,33 @@ def test_the_draft_verifier_accepts_a_faithful_upload(tmp_path: Path) -> None:
     run = _run_verifier(args)
     assert run.returncode == 0, run.stdout + run.stderr
     assert "verified from downloaded bytes: 5 assets hashed" in run.stdout
+
+
+def test_draft_verifies_the_signed_installed_update_artifacts(tmp_path: Path) -> None:
+    args, _downloaded = _draft_fixture(tmp_path, installed_update=True)
+    run = _run_verifier(args)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "verified spectrapdf-1.2.3-uninstall.exe" in run.stdout
+
+
+def test_draft_uninstaller_signature_must_bind_the_exact_versioned_name(tmp_path: Path) -> None:
+    args, _downloaded = _draft_fixture(
+        tmp_path, installed_update=True, uninstaller_signed_name="spectrapdf-1.2.4-uninstall.exe"
+    )
+    run = _run_verifier(args)
+    assert run.returncode != 0
+    assert _verifier_says(run, "the updater signature of spectrapdf-1.2.3-uninstall.exe does not verify")
+
+
+def test_draft_refuses_a_published_uninstaller_signature_file(tmp_path: Path) -> None:
+    args, downloaded = _draft_fixture(tmp_path, installed_update=True)
+    path = downloaded / "assets.json"
+    assets = json.loads(path.read_text())
+    assets.append({"name": "spectrapdf-1.2.3-uninstall.exe.sig", "id": 702, "size": 21})
+    path.write_text(json.dumps(assets))
+    run = _run_verifier(args)
+    assert run.returncode != 0
+    assert _verifier_says(run, "draft assets differ from the built set")
 
 
 def test_the_draft_verifier_refuses_a_same_length_wrong_installer(tmp_path: Path) -> None:
@@ -2694,11 +2888,11 @@ def test_the_bundler_signs_through_the_tracked_script() -> None:
 
 
 @pytest.mark.parametrize("workflow,job", PUBLISHER_JOBS)
-def test_the_signature_gate_precedes_the_publish(workflow: str, job: str) -> None:
+def test_the_signature_gate_precedes_the_draft_hold(workflow: str, job: str) -> None:
     """A build that produced unsigned bytes leaves the draft unpublished."""
     steps = _job_steps(workflow, job)
     names = [name for name, _ in steps]
-    assert names.index(SIGNATURE_GATE_STEP) < names.index(RELEASE_PUBLISH_STEP), workflow
+    assert names.index(SIGNATURE_GATE_STEP) < names.index(RELEASE_DRAFT_HOLD_STEP), workflow
     gate = dict(steps)[SIGNATURE_GATE_STEP]
     assert "Assert-AuthenticodeSigned" in gate, (workflow, gate)
     assert "-setup.exe" in gate, (workflow, gate)
@@ -3769,7 +3963,7 @@ def test_release_smokes_its_vendored_engine_before_publication() -> None:
     smoke = names.index("Built CLI starts the vendored engine")
     assert names.index("Build, sign, and upload to a draft release") < smoke
     assert smoke < names.index("Verify the draft's assets and updater manifest")
-    assert smoke < names.index("Publish the release")
+    assert smoke < names.index(RELEASE_DRAFT_HOLD_STEP)
     command = steps[smoke][1]
     assert "Start-Process" in command and "-Wait" in command
     assert "-RedirectStandardOutput" in command
@@ -3787,7 +3981,7 @@ def test_release_vendors_and_smokes_the_bundled_ghostscript() -> None:
     smoke = names.index("Built CLI runs the bundled Ghostscript")
     assert names.index("Built CLI starts the vendored engine") < smoke
     assert smoke < names.index("Verify the draft's assets and updater manifest")
-    assert smoke < names.index("Publish the release")
+    assert smoke < names.index(RELEASE_DRAFT_HOLD_STEP)
     command = steps[smoke][1]
     assert "src-tauri/target/release/ghostscript/gswin64c.exe" in command
     assert "scripts/bundle-ghostscript.ps1" in command
@@ -3851,6 +4045,13 @@ def test_no_script_runs_an_unpinned_pip_bootstrap() -> None:
         text = _ps_source(name)
         assert '. (Join-Path $PSScriptRoot "pip-bootstrap.ps1")' in text, name
         assert r'Install-PinnedPip -Python "$DestDir\python.exe"' in text, name
+
+
+def test_vendored_wheel_hashing_does_not_depend_on_optional_powershell_cmdlets() -> None:
+    text = (ROOT / "scripts" / "install-vendored-wheels.ps1").read_text(encoding="utf-8")
+    assert "function Get-VendoredWheelSha256" in text
+    assert "[System.Security.Cryptography.SHA256]::Create()" in text
+    assert "Get-FileHash" not in text
 
 
 def test_the_pip_pin_is_one_exact_wheel_and_hash() -> None:

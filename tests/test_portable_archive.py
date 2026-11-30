@@ -58,6 +58,8 @@ foreach ($case in @($request.cases)) {
             'write' { $null = Write-PortableArchive -Path $case.archive -Entries @($case.entries) }
             'verify' { $result.problems = @(Test-PortableArchive -Path $case.archive -Expected @($case.entries)) }
             'name' { $result.name = ConvertTo-PortableEntryName $case.name }
+            'inventory' { $result.inventory = Get-PortablePayloadInventory -Names @($case.names) }
+            'resources' { $result.names = @(Get-InstalledInventoryResourceNames -TauriRoot $case.root -Resources $case.resources) }
             'read' {
                 $directory = Read-PortableArchiveDirectory -Path $case.archive
                 $result.entryCount = $directory.entryCount
@@ -87,6 +89,77 @@ foreach ($case in @($request.cases)) {
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest().upper()
+
+
+def test_inventory_has_exact_owned_paths(shell, tmp_path):
+    names = ["spectrapdf.exe", HIDDEN, UNICODE, "THIRD-PARTY-LICENSES.md"]
+    results = _drive(
+        shell,
+        tmp_path,
+        [
+            {"key": "good", "mode": "inventory", "names": names},
+            {"key": "duplicate", "mode": "inventory", "names": ["engine/A.py", "engine/a.py"]},
+            {"key": "backslash", "mode": "inventory", "names": [r"engine\a.py"]},
+            {"key": "traversal", "mode": "inventory", "names": ["engine/../a.py"]},
+            {"key": "reserved", "mode": "inventory", "names": ["Payload-files.txt"]},
+            {"key": "reserves_a_parent", "mode": "inventory", "names": ["Payload-files.txt/a.py"]},
+            {"key": "reserved_signature", "mode": "inventory", "names": ["payload-files.txt.sig"]},
+        ],
+    )
+    assert results["good"]["inventory"] == "\n".join(sorted([*names, "payload-files.txt", "payload-files.txt.sig"])) + "\n"
+    assert all(not results[key]["ok"] for key in results if key != "good")
+
+
+def test_installed_inventory_maps_explicit_tauri_resources(shell, tmp_path):
+    staged = tmp_path / "staged"
+    _make_tree(staged)
+    results = _drive(
+        shell,
+        tmp_path,
+        [
+            {"key": "good", "mode": "resources", "root": str(staged), "resources": {
+                "engine": "engine-output",
+                "icc": "icc",
+                "THIRD-PARTY-LICENSES.md": "notices/LICENSE.md",
+            }},
+            {"key": "glob", "mode": "resources", "root": str(staged), "resources": {"engine/*": "engine"}},
+        ],
+    )
+    assert results["good"]["ok"], results["good"]["error"]
+    assert set(results["good"]["names"]) == {
+        "engine-output/nested/deep/module.py", HIDDEN.replace("engine/", "engine-output/"),
+        UNICODE, "notices/LICENSE.md",
+    }
+    assert not results["glob"]["ok"]
+
+
+def test_installed_inventory_seed_config_preserves_shell_staging(shell, tmp_path):
+    tauri = tmp_path / "src-tauri"
+    tauri.mkdir()
+    (tauri / "tauri.conf.json").write_text(json.dumps({
+        "version": "2026.1129.176",
+        "build": {"beforeBundleCommand": "npm run build:shell-menu"},
+        "bundle": {"resources": {"example-dir": "engine"}},
+    }), encoding="utf-8")
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(BUILDER),
+         "-ProjectRoot", str(tmp_path), "-WriteInstalledUpdateConfig"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    overlay_dir = tauri / "target" / "installed-update"
+    signed_name = "spectrapdf-2026.1129.176-payload-files.txt"
+    overlay = json.loads((overlay_dir / "tauri.conf.json").read_bytes())
+    assert overlay["bundle"]["resources"] == {
+        f"target/installed-update/{signed_name}": "payload-files.txt",
+        f"target/installed-update/{signed_name}.sig": "payload-files.txt.sig",
+    }
+    assert overlay["build"]["beforeBundleCommand"] == (
+        "npm run build:shell-menu && powershell -NoProfile -ExecutionPolicy Bypass "
+        "-File scripts/build-portable-zip.ps1 -StageInstalledInventory"
+    )
+    assert (overlay_dir / signed_name).read_bytes() == b""
+    assert (overlay_dir / f"{signed_name}.sig").read_bytes() == b""
 
 
 def _make_tree(root: Path) -> list[dict]:

@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026.1130.176
+
+**Automatic updates prepare in the background**
+
+### Changed
+- Prepare and validate installed updates while Spectra PDF remains available. Restart applies the prepared update; installs on 175 continue through the existing installer.
+- Verify the signed installed payload inventory before staging and before applying an update.
+
+### Fixed
+- Recover or roll back an interrupted installed update before starting the app.
+
 ## 2026.1129.175
 
 **A warning for cut-off HEIC pictures, and a move to Python 3.15**

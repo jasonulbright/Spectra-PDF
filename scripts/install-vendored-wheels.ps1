@@ -20,6 +20,21 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Windows PowerShell in some build hosts does not auto-load the optional
+# Utility module. Hash this pinned input with .NET so verification does not
+# depend on that host configuration.
+function Get-VendoredWheelSha256([string]$Path) {
+    $stream = [System.IO.File]::OpenRead($Path)
+    $algorithm = $null
+    try {
+        $algorithm = [System.Security.Cryptography.SHA256]::Create()
+        return [System.BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        if ($algorithm) { $algorithm.Dispose() }
+    }
+}
+
 $rows = @()
 $seenHeader = $false
 foreach ($line in (Get-Content $Manifest -Encoding UTF8)) {
@@ -59,7 +74,7 @@ if ($bad) { throw "vendored-wheel gate refused:`n  " + ($bad -join "`n  ") }
 foreach ($r in $rows) {
     $path = Join-Path $VendorDir $r.file
     if (-not (Test-Path $path)) { throw "$($r.file): not present in $VendorDir" }
-    $sha = (Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()
+    $sha = Get-VendoredWheelSha256 -Path $path
     if ($sha -ne $r.sha256) { throw "$($r.file): sha256 $sha does not match the pinned $($r.sha256)" }
 }
 
