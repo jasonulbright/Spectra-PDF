@@ -1363,6 +1363,10 @@ pub fn on_launch(app: &AppHandle) {
             }
         }
         publish(&app);
+        #[cfg(windows)]
+        if matches!(state.container(), ContainerKind::Installed) {
+            system::retry_size_registration_on_launch();
+        }
     });
 }
 
