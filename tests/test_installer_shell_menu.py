@@ -82,19 +82,23 @@ def test_only_a_real_uninstall_removes_the_commands_and_the_policy_key() -> None
 def test_a_loaded_handler_is_moved_aside_before_the_payload_is_copied() -> None:
     pre = _block("!macro NSIS_HOOK_PREINSTALL")
     refusal = pre.index("SetErrorLevel 2")
+    assert pre.index("StrCpy $SpectraPreparingInstall 1") > refusal
+    cleanup = _block("!macro SPECTRA_PREPARE_INSTALL_PAYLOAD")
     for arch in ("x64", "arm64"):
-        assert pre.index(f'!insertmacro SPECTRA_RETIRE_SHELL_DLL "{arch}"') > refusal
+        assert f'!insertmacro SPECTRA_RETIRE_SHELL_DLL "{arch}"' in cleanup
 
 
 def test_nothing_is_changed_before_a_running_app_can_cancel_the_run() -> None:
     pre = _block("!macro NSIS_HOOK_PREINSTALL")
     check = pre.index('!insertmacro SPECTRA_REQUIRE_APP_CLOSED "install" "spectrapdf.exe"')
-    assert check < pre.index('!insertmacro SPECTRA_RETIRE_SHELL_DLL "x64"')
+    assert check < pre.index("StrCpy $SpectraPreparingInstall 1")
     uninstall = _preuninstall()
     first = uninstall.strip().splitlines()[0].strip()
-    assert first == '!insertmacro SPECTRA_REQUIRE_APP_CLOSED "uninstall" "spectrapdf.exe"'
-    assert uninstall.index(first) < uninstall.index("shell-menu uninstall-machine")
-    assert uninstall.index(first) < uninstall.index("DeleteRegKey")
+    closed = '!insertmacro SPECTRA_REQUIRE_APP_CLOSED "uninstall" "spectrapdf.exe"'
+    assert first == "!insertmacro SPECTRA_ACQUIRE_MAINTENANCE"
+    assert uninstall.index(first) < uninstall.index(closed)
+    assert uninstall.index(closed) < uninstall.index("shell-menu uninstall-machine")
+    assert uninstall.index(closed) < uninstall.index("DeleteRegKey")
     closed = _block("!macro SPECTRA_REQUIRE_APP_CLOSED ID EXE")
     assert closed.index("Abort $R1") > closed.index("IDCANCEL spectra_cancel_${ID}")
 
@@ -175,7 +179,10 @@ def _makensis() -> Path:
 
 def _shared_block() -> str:
     hooks = _hooks()
-    return hooks[hooks.index("; ── Machine policy") : hooks.index("Function SpectraPdfGuiInit")]
+    before_override, after_override = hooks[
+        hooks.index("; ── Machine policy") : hooks.index("Function SpectraPdfGuiInit")
+    ].split("!ifmacrondef CheckIfAppIsRunning", 1)
+    return before_override + after_override[after_override.index("; ── File Explorer command handler") :]
 
 
 def _run_probe(tmp_path: Path, body: str, prelude: str = "") -> str:

@@ -172,10 +172,11 @@ def _offline_draft(tmp_path: Path) -> tuple[Path, Path]:
     return portable, downloaded
 
 
-def _add_entry(portable: Path, downloaded: Path, tag: str = "v9.9.9") -> subprocess.CompletedProcess:
+def _add_entry(portable: Path, downloaded: Path, tag: str = "v9.9.9", installed: bool = False) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["pwsh", "-NoProfile", "-File", str(ENTRY_SCRIPT), "-Repo", "o/r", "-Tag", tag,
-         "-Portable", str(portable), "-Offline", str(downloaded)],
+         "-Portable", str(portable), "-Offline", str(downloaded)]
+        + (["-IncludeInstalledUpdateArtifacts"] if installed else []),
         capture_output=True, text=True,
     )
 
@@ -201,6 +202,50 @@ def test_the_entry_is_added_and_every_existing_key_is_kept(tmp_path: Path) -> No
     assets = json.loads((downloaded / "assets.json").read_text(encoding="utf-8"))
     sizes = {a["name"]: a["size"] for a in assets}
     assert sizes["latest.json"] == len(raw)
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_uninstaller_entry_follows_the_release_schema(tmp_path: Path, installed: bool) -> None:
+    _require_pwsh()
+    portable, downloaded = _offline_draft(tmp_path)
+    uninstaller = "spectrapdf-9.9.9-uninstall.exe"
+    contents = b"MZ uninstaller fixture"
+    (portable / uninstaller).write_bytes(contents)
+    (portable / f"{uninstaller}.sig").write_text("uninstaller-signature\n", encoding="ascii")
+    assets_path = downloaded / "assets.json"
+    assets = json.loads(assets_path.read_text(encoding="utf-8"))
+    assets.append({"name": uninstaller, "id": 103, "size": len(contents)})
+    assets_path.write_text(json.dumps(assets), encoding="ascii")
+
+    run = _add_entry(portable, downloaded, installed=installed)
+    assert run.returncode == 0, run.stdout + run.stderr
+    raw = (downloaded / "latest.json").read_bytes()
+    manifest = json.loads(raw)
+    for key, entry in ORIGINAL["platforms"].items():
+        assert manifest["platforms"][key] == entry
+    expected = {"windows-x86_64-portable"}
+    if installed:
+        expected.add("windows-x86_64-uninstall")
+        assert manifest["platforms"]["windows-x86_64-uninstall"] == {
+            "signature": "uninstaller-signature",
+            "url": "https://api.github.com/repos/o/r/releases/assets/103",
+        }
+    assert set(manifest["platforms"]) == set(ORIGINAL["platforms"]) | expected
+    assert _add_entry(portable, downloaded, installed=installed).returncode == 0
+    assert (downloaded / "latest.json").read_bytes() == raw
+
+
+def test_uninstaller_entry_refuses_a_missing_exact_asset_without_changing_manifest(tmp_path: Path) -> None:
+    _require_pwsh()
+    portable, downloaded = _offline_draft(tmp_path)
+    uninstaller = "spectrapdf-9.9.9-uninstall.exe"
+    (portable / uninstaller).write_bytes(b"MZ uninstaller fixture")
+    (portable / f"{uninstaller}.sig").write_text("uninstaller-signature\n", encoding="ascii")
+    before = (downloaded / "latest.json").read_bytes()
+    run = _add_entry(portable, downloaded, installed=True)
+    assert run.returncode != 0
+    assert f"assets named '{uninstaller}'" in (run.stdout + run.stderr).replace("\n", " ")
+    assert (downloaded / "latest.json").read_bytes() == before
 
 
 def test_a_rerun_replaces_the_entry(tmp_path: Path) -> None:

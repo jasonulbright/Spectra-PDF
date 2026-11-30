@@ -106,6 +106,11 @@
 # name the file that was signed: the updater refuses a signature whose `file:`
 # field is not the asset it expects for that version.
 #
+# -ExpectInstalledUpdateArtifacts also requires the versioned uninstaller,
+# its checksum, and its inline windows-x86_64-uninstall signature. The
+# signature file stays local. The portable gate checks payload-files.txt
+# against the trusted build map; this gate checks the uploaded ZIP bytes.
+#
 # -Offline <dir> skips the API and reads <dir>/release.json, <dir>/assets.json
 # and the "downloaded" asset files from <dir>; the comparison is otherwise the
 # same, which is what tests/test_ci_capability_setup.py drives. -Repo is still
@@ -124,6 +129,7 @@ param(
     [string]$LinuxDir = "",
     [switch]$ExpectSigned,
     [switch]$ExpectPortableEntry,
+    [switch]$ExpectInstalledUpdateArtifacts,
     [string]$PublicKey = "",
     [string]$Python = "python",
     [string]$SignerCommonName = "Jason Ulbright"
@@ -194,6 +200,10 @@ if ($LinuxDir) {
 if ($ExpectPortableEntry) {
     $expectedPlatforms += "windows-x86_64-portable"
 }
+if ($ExpectInstalledUpdateArtifacts) {
+    if (-not $ExpectPortableEntry) { throw "-ExpectInstalledUpdateArtifacts requires -ExpectPortableEntry" }
+    $expectedPlatforms += "windows-x86_64-uninstall"
+}
 
 if ($Offline) {
     $Downloads = $Offline
@@ -229,6 +239,16 @@ if ($ExpectPortableEntry) {
 }
 $sums = Get-Item -LiteralPath (Join-Path $Bundle "SHA256SUMS.txt")
 $local = @($installer) + @($signature) + @($portableZip) + @($sums)
+if ($ExpectInstalledUpdateArtifacts) {
+    $uninstallerName = "spectrapdf-$version-uninstall.exe"
+    $uninstaller = Get-Item -LiteralPath (Join-Path $Portable $uninstallerName)
+    if ($uninstaller.PSIsContainer -or $uninstaller.Name -cne $uninstallerName) {
+        throw "expected installed update uninstaller named '$uninstallerName'"
+    }
+    $uninstallerSig = Get-Item -LiteralPath "$($uninstaller.FullName).sig"
+    if ($uninstallerSig.PSIsContainer) { throw 'expected an installed update uninstaller signature file' }
+    $local += $uninstaller
+}
 if ($linux) { $local += $linux.Uploaded }
 
 # Local file -> the name GitHub serves it under. Every later lookup of a
@@ -293,6 +313,10 @@ foreach ($file in $local) {
 if ($ExpectSigned) {
     Assert-AuthenticodeSigned -Path (Get-Downloaded $assetNameOf[$installer[0].Name]).path `
         -ExpectedSubjectCommonName $SignerCommonName
+    if ($ExpectInstalledUpdateArtifacts) {
+        Assert-AuthenticodeSigned -Path (Get-Downloaded $uninstallerName).path `
+            -ExpectedSubjectCommonName $SignerCommonName
+    }
 }
 
 # The checksum file the public will verify against, read from the draft, must
@@ -302,6 +326,7 @@ if ($ExpectSigned) {
 # The names are GitHub's, not the build directory's: `sha256sum -c` is run
 # against downloaded files, and no mapping is applied at that point.
 $checksummedFiles = @($installer) + @($portableZip)
+if ($ExpectInstalledUpdateArtifacts) { $checksummedFiles += $uninstaller }
 if ($linux) { $checksummedFiles += $linux.Checksummed }
 $checksummed = Sort-Ordinal @($checksummedFiles | ForEach-Object { Get-GitHubAssetName $_.Name })
 $named = @()
@@ -346,6 +371,14 @@ if ($portableSig) {
     $portableSigText = (Get-Content -LiteralPath $portableSig.FullName -Raw).Trim()
     $entryOf["windows-x86_64-portable"] = @{ url = $portableUrl; signature = $portableSigText; artifact = "built portable zip" }
 }
+if ($ExpectInstalledUpdateArtifacts) {
+    $uninstallerId = (Get-Downloaded $uninstallerName).id
+    $uninstallerUrl = "https://api.github.com/repos/$Repo/releases/assets/$uninstallerId"
+    $uninstallerSigText = (Get-Content -LiteralPath $uninstallerSig.FullName -Raw).Trim()
+    $entryOf["windows-x86_64-uninstall"] = @{
+        url = $uninstallerUrl; signature = $uninstallerSigText; artifact = "built uninstaller"
+    }
+}
 # Platform entries are re-keyed into an ordinal map: `$manifest.platforms.$name`
 # resolves a property case-insensitively, which would let `Windows-x86_64-NSIS`
 # stand in for the key the updater actually looks up.
@@ -382,6 +415,9 @@ function Assert-UpdaterSignature([string]$signatureFile, [string]$downloadedPath
 if ($portableSig) {
     Assert-UpdaterSignature $portableSig.FullName (Get-Downloaded $assetNameOf[$portableZip[0].Name]).path $portableZip[0].Name
     Assert-UpdaterSignature $signature.FullName (Get-Downloaded $assetNameOf[$installer[0].Name]).path $installer[0].Name
+}
+if ($ExpectInstalledUpdateArtifacts) {
+    Assert-UpdaterSignature $uninstallerSig.FullName (Get-Downloaded $uninstallerName).path $uninstallerName
 }
 
 # The real on-disk path: full, and with each segment's case as the file system
@@ -565,6 +601,13 @@ try {
     } else {
         Remove-Item Env:SPECTRAPDF_UPDATER_PORTABLE_URL -ErrorAction SilentlyContinue
         Remove-Item Env:SPECTRAPDF_UPDATER_PORTABLE_SIGNATURE_FILE -ErrorAction SilentlyContinue
+    }
+    if ($ExpectInstalledUpdateArtifacts) {
+        $env:SPECTRAPDF_UPDATER_UNINSTALLER_URL = $uninstallerUrl
+        $env:SPECTRAPDF_UPDATER_UNINSTALLER_SIGNATURE_FILE = $uninstallerSig.FullName
+    } else {
+        Remove-Item Env:SPECTRAPDF_UPDATER_UNINSTALLER_URL -ErrorAction SilentlyContinue
+        Remove-Item Env:SPECTRAPDF_UPDATER_UNINSTALLER_SIGNATURE_FILE -ErrorAction SilentlyContinue
     }
     if ($linux) {
         $env:SPECTRAPDF_UPDATER_LINUX_URL = $appImageUrl

@@ -7,6 +7,9 @@
 ; - /? switch dialog
 
 !include "FileFunc.nsh"
+!include "Win\RestartManager.nsh"
+
+!define SPECTRA_INSTALL_DEFERRED 73
 
 ; ── Install-directory key adoption ──────────────────────────────────────
 ; The template stores the install directory under Software\<publisher>\<product>
@@ -67,6 +70,51 @@
 Var SpectraPolicyAutoUpdate
 Var SpectraPolicyFieldScripts
 Var SpectraPolicyExplorerMenu
+Var SpectraAutomaticInstall
+Var SpectraPreparingInstall
+Var SpectraMaintenanceHandle
+Var SpectraMaintenancePath
+
+; Stage 1 and Stage 2 open this file with read/write sharing. Setup and
+; uninstall open it without sharing before touching the install. The machine
+; updater folder is already protected by SYSTEM/Administrators ACLs whenever
+; its scheduled task exists; a fresh install has no updater to coordinate.
+!macro SPECTRA_ACQUIRE_MAINTENANCE
+  StrCpy $SpectraMaintenanceHandle 0
+  ReadEnvStr $SpectraMaintenancePath "ProgramData"
+  ${If} $SpectraMaintenancePath == ""
+    DetailPrint "Could not resolve the Windows ProgramData folder."
+    ${If} ${Silent}
+      SetErrorLevel 4
+      Quit
+    ${Else}
+      MessageBox MB_ICONEXCLAMATION|MB_OK "Setup could not resolve the Windows ProgramData folder."
+      Abort
+    ${EndIf}
+  ${EndIf}
+  StrCpy $SpectraMaintenancePath "$SpectraMaintenancePath\Spectra PDF Update\system"
+  ${If} ${FileExists} "$SpectraMaintenancePath"
+    System::Call 'kernel32::CreateFileW(w "$SpectraMaintenancePath\maintenance.lock", i 0xC0000000, i 0, p 0, i 4, i 0x00200080, p 0) p.r0'
+    ${If} $0 == -1
+      DetailPrint "An automatic update is active; setup or uninstall must be retried after it finishes."
+      ${If} ${Silent}
+        SetErrorLevel 4
+        Quit
+      ${Else}
+        MessageBox MB_ICONEXCLAMATION|MB_OK "An automatic update is active. Wait for it to finish, then retry setup or uninstall."
+        Abort
+      ${EndIf}
+    ${EndIf}
+    StrCpy $SpectraMaintenanceHandle $0
+  ${EndIf}
+!macroend
+
+!macro SPECTRA_RELEASE_MAINTENANCE
+  ${If} $SpectraMaintenanceHandle != 0
+    System::Call 'kernel32::CloseHandle(p $SpectraMaintenanceHandle) i.r0'
+    StrCpy $SpectraMaintenanceHandle 0
+  ${EndIf}
+!macroend
 
 !macro SPECTRA_CAPTURE_POLICY NAME VAR
   ClearErrors
@@ -87,12 +135,8 @@ Var SpectraPolicyExplorerMenu
 !macroend
 
 ; ── Running application ─────────────────────────────────────────────────
-; The template's own running-app check comes after the hooks, and a cancel
-; there would leave the File Explorer commands removed or their handler moved
-; aside under an application that stays installed. This check runs first, with
-; the template's messages and plugin, so a cancel aborts before anything is
-; changed, and the template's check then finds nothing running. ID keeps the
-; labels unique per insertion; EXE is the process image name.
+; Manual maintenance can ask the user to close the running app. ID keeps
+; the labels unique per insertion; EXE is the process image name.
 !macro SPECTRA_REQUIRE_APP_CLOSED ID EXE
   nsis_tauri_utils::FindProcess "${EXE}"
   Pop $R0
@@ -118,6 +162,172 @@ Var SpectraPolicyExplorerMenu
       Abort $R1
   ${EndIf}
   spectra_closed_${ID}:
+!macroend
+
+; The old updater checks the target before starting setup. Check it again
+; here, immediately before changing files. A different copy can have the
+; same image name, and a user can start the target after the waiter's check.
+!macro SPECTRA_START_RESTART_MANAGER_SESSION
+  StrCpy $R0 ""
+  !insertmacro RestartManager_StartSession $R0
+!macroend
+
+!macro SPECTRA_REQUIRE_AUTOMATIC_INSTALL EXE
+  !define SpectraAutomaticAdmission ${__LINE__}
+  SetRegView 64
+  ClearErrors
+  ReadRegDWORD $R1 HKLM "${SPECTRA_POLICY_KEY}" "DisableAutoUpdate"
+  SetRegView lastused
+  ${If} $R1 == 1
+    DetailPrint "Automatic updates are disabled by policy."
+    SetErrorLevel 4
+    Quit
+  ${EndIf}
+
+  ${IfNot} ${FileExists} "${EXE}"
+    DetailPrint "The automatic update target is missing."
+    SetErrorLevel 4
+    Quit
+  ${EndIf}
+  !insertmacro SPECTRA_START_RESTART_MANAGER_SESSION
+  ${If} $R0 != ""
+    StrCpy $0 "unknown"
+    !insertmacro RestartManager_RegisterFile $R0 "$INSTDIR\${EXE}"
+    ${If} $0 == "0"
+      StrCpy $0 "unknown"
+      StrCpy $1 "unknown"
+      StrCpy $2 "0"
+      StrCpy $3 "unknown"
+      System::Call 'RSTRTMGR::RmGetList(i$R0, *i .r1, *i .r2, p 0, *i .r3) i .r0'
+      !insertmacro RestartManager_EndSession $R0
+      ${If} $0 == "0"
+      ${AndIf} $1 == "0"
+      ${AndIf} $2 == "0"
+      ${AndIf} $3 == "0"
+        Goto spectra_automatic_install_admitted_${SpectraAutomaticAdmission}
+      ${EndIf}
+      ${If} $0 == "234"
+        Goto spectra_automatic_target_busy_${SpectraAutomaticAdmission}
+      ${ElseIf} $0 == "0"
+        ${If} $1 != "0"
+        ${OrIf} $2 != "0"
+        ${OrIf} $3 != "0"
+          Goto spectra_automatic_target_busy_${SpectraAutomaticAdmission}
+        ${EndIf}
+      ${EndIf}
+    ${Else}
+      !insertmacro RestartManager_EndSession $R0
+    ${EndIf}
+  ${EndIf}
+
+  ; Restart Manager is the precise check, but some Windows install contexts
+  ; return an invalid session handle. Fall back to the same process finder
+  ; used by manual maintenance so an API failure does not strand updates.
+  nsis_tauri_utils::FindProcess "${EXE}"
+  Pop $R1
+  ${If} $R1 != "0"
+    Goto spectra_automatic_install_admitted_${SpectraAutomaticAdmission}
+  ${EndIf}
+  spectra_automatic_target_busy_${SpectraAutomaticAdmission}:
+  DetailPrint "The automatic update target is in use or could not be checked."
+  SetErrorLevel ${SPECTRA_INSTALL_DEFERRED}
+  Quit
+  spectra_automatic_install_admitted_${SpectraAutomaticAdmission}:
+  !undef SpectraAutomaticAdmission
+!macroend
+
+; Tauri calls this after PREINSTALL and before its first payload copy.
+; Manual maintenance retains its existing close prompt. Automatic update
+; refuses a live target. Both finish admission before install cleanup.
+!ifmacrondef CheckIfAppIsRunning
+  !error "The Tauri template must define CheckIfAppIsRunning before including Spectra PDF installer hooks."
+!endif
+!macroundef CheckIfAppIsRunning
+!macro CheckIfAppIsRunning EXE PRODUCT
+  !ifdef SpectraInstallAdmissionPending
+    !undef SpectraInstallAdmissionPending
+    !define SpectraInstallAdmissionWired
+  !endif
+  !define SpectraImageCheck ${__LINE__}
+  ${If} $SpectraAutomaticInstall = 1
+    !insertmacro SPECTRA_REQUIRE_AUTOMATIC_INSTALL "${EXE}"
+    Goto spectra_image_check_done_${SpectraImageCheck}
+  ${EndIf}
+  ${IfNot} ${FileExists} "${EXE}"
+    Goto spectra_image_check_done_${SpectraImageCheck}
+  ${EndIf}
+  nsis_tauri_utils::StrReplace "$(appRunning)" "{{product_name}}" "${PRODUCT}"
+  Pop $R1
+  nsis_tauri_utils::StrReplace "$(appRunningOkKill)" "{{product_name}}" "${PRODUCT}"
+  Pop $R2
+  nsis_tauri_utils::StrReplace "$(failedToKillApp)" "{{product_name}}" "${PRODUCT}"
+  Pop $R3
+  !insertmacro SPECTRA_START_RESTART_MANAGER_SESSION
+  ${If} $R0 == ""
+    Goto spectra_manual_query_failed_${SpectraImageCheck}
+  ${EndIf}
+  StrCpy $0 "unknown"
+  !insertmacro RestartManager_RegisterFile $R0 "$INSTDIR\${EXE}"
+  ${If} $0 != "0"
+    Goto spectra_manual_query_failed_${SpectraImageCheck}
+  ${EndIf}
+  StrCpy $0 "unknown"
+  StrCpy $1 "unknown"
+  StrCpy $2 "0"
+  StrCpy $3 "unknown"
+  System::Call 'RSTRTMGR::RmGetList(i$R0, *i .r1, *i .r2, p 0, *i .r3) i .r0'
+  ${If} $0 == "234"
+    IfSilent spectra_manual_shutdown_${SpectraImageCheck} 0
+    ${IfThen} $PassiveMode != 1 ${|} MessageBox MB_OKCANCEL $R2 IDOK spectra_manual_shutdown_${SpectraImageCheck} IDCANCEL spectra_manual_cancel_${SpectraImageCheck} ${|}
+    spectra_manual_shutdown_${SpectraImageCheck}:
+      StrCpy $0 "unknown"
+      System::Call 'RSTRTMGR::RmShutdown(i$R0, i ${RmForceShutdown}, p 0) i .r0'
+      ${If} $0 != "0"
+        IfSilent spectra_manual_silent_${SpectraImageCheck} spectra_manual_ui_${SpectraImageCheck}
+        spectra_manual_silent_${SpectraImageCheck}:
+          System::Call 'kernel32::AttachConsole(i -1)i.r0'
+          ${If} $0 != 0
+            System::Call 'kernel32::GetStdHandle(i -11)i.r0'
+            System::Call 'kernel32::SetConsoleTextAttribute(i r0, i 0x0004)'
+            FileWrite $0 "$R1$\n"
+          ${EndIf}
+          !insertmacro RestartManager_EndSession $R0
+          Abort
+        spectra_manual_ui_${SpectraImageCheck}:
+        !insertmacro RestartManager_EndSession $R0
+        Abort $R3
+      ${EndIf}
+      Goto spectra_manual_end_${SpectraImageCheck}
+    spectra_manual_cancel_${SpectraImageCheck}:
+      !insertmacro RestartManager_EndSession $R0
+      Abort $R1
+  ${ElseIf} $0 != "0"
+  ${OrIf} $1 != "0"
+  ${OrIf} $3 != "0"
+    Goto spectra_manual_query_failed_${SpectraImageCheck}
+  ${EndIf}
+  spectra_manual_end_${SpectraImageCheck}:
+  !insertmacro RestartManager_EndSession $R0
+  Goto spectra_image_check_done_${SpectraImageCheck}
+  spectra_manual_query_failed_${SpectraImageCheck}:
+  ${If} $R0 != ""
+    !insertmacro RestartManager_EndSession $R0
+  ${EndIf}
+  ${If} $SpectraPreparingInstall <> 1
+    Goto spectra_image_check_done_${SpectraImageCheck}
+  ${EndIf}
+  DetailPrint "The installation target could not be checked."
+  ${IfNot} ${Silent}
+  ${AndIf} $PassiveMode != 1
+    MessageBox MB_OK|MB_ICONEXCLAMATION $R3
+  ${EndIf}
+  SetErrorLevel 4
+  Quit
+  spectra_image_check_done_${SpectraImageCheck}:
+  ${If} $SpectraPreparingInstall = 1
+    !insertmacro SPECTRA_PREPARE_INSTALL_PAYLOAD
+  ${EndIf}
+  !undef SpectraImageCheck
 !macroend
 
 ; ── File Explorer command handler ───────────────────────────────────────
@@ -287,9 +497,19 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+!macro SPECTRA_PREPARE_INSTALL_PAYLOAD
+  !insertmacro SPECTRA_REMOVE_OLD_RUNTIME
+  !insertmacro SPECTRA_RETIRE_SHELL_DLL "x64"
+  !insertmacro SPECTRA_RETIRE_SHELL_DLL "arm64"
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
-  ; /S shows no GUI, so the GUI-init adoption never ran.
+  !define SpectraInstallAdmissionPending
+  !insertmacro SPECTRA_ACQUIRE_MAINTENANCE
+  ; /S shows no GUI, so the GUI-init adoption never ran. The automatic
+  ; updater always supplies the target with /D=.
   ${If} ${Silent}
+  ${AndIf} $UpdateMode <> 1
     !insertmacro SPECTRA_ADOPT_LEGACY_INSTALL_DIR
     SetOutPath $INSTDIR
   ${EndIf}
@@ -316,10 +536,12 @@ FunctionEnd
     ${EndIf}
   ${EndIf}
 
-  !insertmacro SPECTRA_REQUIRE_APP_CLOSED "install" "spectrapdf.exe"
-  !insertmacro SPECTRA_REMOVE_OLD_RUNTIME
-  !insertmacro SPECTRA_RETIRE_SHELL_DLL "x64"
-  !insertmacro SPECTRA_RETIRE_SHELL_DLL "arm64"
+  ${If} $UpdateMode = 1
+    StrCpy $SpectraAutomaticInstall 1
+  ${Else}
+    !insertmacro SPECTRA_REQUIRE_APP_CLOSED "install" "spectrapdf.exe"
+  ${EndIf}
+  StrCpy $SpectraPreparingInstall 1
 !macroend
 
 ; The install record is written whole under a staging name, flushed, and
@@ -346,6 +568,10 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  !ifndef SpectraInstallAdmissionWired
+    !error "The Tauri template must call CheckIfAppIsRunning between PREINSTALL and POSTINSTALL."
+  !endif
+  !undef SpectraInstallAdmissionWired
   !insertmacro SPECTRA_DROP_LEGACY_INSTALL_DIR
 
   ; The install record. Its PRESENCE is how the application knows it was
@@ -422,9 +648,11 @@ FunctionEnd
 
   ; Refresh shell icon cache
   System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, p 0, p 0)'
+  !insertmacro SPECTRA_RELEASE_MAINTENANCE
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro SPECTRA_ACQUIRE_MAINTENANCE
   !insertmacro SPECTRA_REQUIRE_APP_CLOSED "uninstall" "spectrapdf.exe"
 
   ; Remove context menu entries
@@ -473,4 +701,11 @@ FunctionEnd
 
   ; Refresh shell icon cache
   System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, p 0, p 0)'
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  ; The updater lease is outside the install tree; keep it held through all
+  ; payload and registry deletion, then let a later installation recreate the
+  ; machine update task and its protected state.
+  !insertmacro SPECTRA_RELEASE_MAINTENANCE
 !macroend

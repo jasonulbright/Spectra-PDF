@@ -4029,7 +4029,7 @@ dependencies = [
 
 [[package]]
 name = "spectrapdf"
-version = "2026.1129.175"
+version = "2026.1130.176"
 dependencies = [
  "base64 0.22.1",
  "clap",

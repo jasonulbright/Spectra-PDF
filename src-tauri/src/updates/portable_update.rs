@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const UPDATE_DIR: &str = ".spectra-update";
 pub const MAIN_EXE: &str = "spectrapdf.exe";
@@ -303,6 +303,9 @@ pub fn extract(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwapError {
+    /// The swap was declined before the first move, and the journal was
+    /// removed. The caller may keep the stage and retry at a later exit.
+    Deferred(String),
     /// The swap failed and every moved entry is back where it was.
     RolledBack(String),
     /// The swap failed and at least one entry could not be moved back; the
@@ -313,7 +316,7 @@ pub enum SwapError {
 impl std::fmt::Display for SwapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SwapError::RolledBack(m) | SwapError::Incomplete(m) => f.write_str(m),
+            SwapError::Deferred(m) | SwapError::RolledBack(m) | SwapError::Incomplete(m) => f.write_str(m),
         }
     }
 }
@@ -333,6 +336,14 @@ impl std::fmt::Display for SwapError {
 #[serde(rename_all = "camelCase")]
 pub struct SwapRecord {
     pub version: String,
+    /// Start time of this journal, used to protect the brief launch handoff
+    /// between SYSTEM apply and the user-session trial.
+    #[serde(default)]
+    pub created_at_ms: u64,
+    /// Present only for an installed update that must wait for the user
+    /// session to prove GUI readiness before it commits.
+    #[serde(default)]
+    pub trial_run_id: Option<String>,
     pub helper_pid: u32,
     /// The helper's creation time ([`super::proc::creation_time`]); 0 when
     /// unknown. A process with this pid and another creation time is not the
@@ -376,7 +387,22 @@ fn move_entry(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// A rename over an existing file in one step.
 fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    retried(|| fs::rename(from, to))
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
+        use windows::core::PCWSTR;
+
+        let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+        let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+        retried(|| unsafe {
+            ReplaceFileW(PCWSTR(to.as_ptr()), PCWSTR(from.as_ptr()), PCWSTR::null(), REPLACE_FILE_FLAGS(0), None, None)
+        }.map_err(std::io::Error::other))
+    }
+    #[cfg(not(windows))]
+    {
+        retried(|| fs::rename(from, to))
+    }
 }
 
 /// Copies `from` to `to` through `scratch`, flushed to disk before the final
@@ -466,49 +492,50 @@ fn place(layout: &Layout, name: &str) -> Result<(), String> {
         .map_err(|e| format!("{} could not be put in place: {e}", current.display()))
 }
 
-/// Puts the backed-up executable back in the root. A rename over the current
-/// one is tried first, so the root never lacks an executable. When the current
-/// one is a running image, which no rename can replace, it is renamed into
-/// `retired` first and the backup is moved into the free name.
-fn restore_exe(layout: &Layout, backup: &Path, current: &Path) -> std::io::Result<()> {
-    let replaced = match replace_file(backup, current) {
-        Ok(()) => return Ok(()),
-        Err(error) if exists(current) => error,
-        Err(error) => return Err(error),
-    };
-    fs::create_dir_all(&layout.retired)?;
-    let aside = layout.retired.join(format!(
-        "{}-{MAIN_EXE}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    ));
-    if fs::rename(current, &aside).is_err() {
-        return Err(replaced);
+/// Puts the backed-up executable back in the root with one replacement
+/// operation. If Windows still holds the current image open, leave the swap
+/// journal intact so a later recovery can retry. Never move the recovery
+/// launcher away from its fixed path.
+fn restore_exe(layout: &Layout, backup: &Path, current: &Path, allow_retire: bool) -> std::io::Result<()> {
+    if exists(current) {
+        match replace_file(backup, current) {
+            Ok(()) => Ok(()),
+            Err(_error) if allow_retire => {
+                fs::create_dir_all(&layout.retired)?;
+                let aside = layout.retired.join(format!(
+                    "{}-{MAIN_EXE}",
+                    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default()
+                ));
+                fs::rename(current, &aside)?;
+                if let Err(restore_error) = retried(|| fs::rename(backup, current)) {
+                    let _ = fs::rename(&aside, current);
+                    Err(restore_error)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        move_entry(backup, current)
     }
-    if let Err(error) = retried(|| fs::rename(backup, current)) {
-        let _ = fs::rename(&aside, current);
-        return Err(error);
-    }
-    Ok(())
 }
 
 /// Puts every name back from what the three folders show, last name first.
 /// Each step runs only when its own state is found, so a second run after an
 /// interruption finishes the first. Returns what could not be moved back.
-fn roll_back(layout: &Layout, names: &[String]) -> Vec<String> {
+fn roll_back(layout: &Layout, names: &[String], allow_retire: bool) -> Vec<String> {
     let mut failures = Vec::new();
     for name in names.iter().rev() {
         let current = layout.root.join(name);
         let staged = layout.staged.join(name);
         let backup = layout.backup.join(name);
         if is_exe(name) {
-            // Cut off after the backup copy and before the rename: the root
-            // still holds the old executable, possibly as the running image,
-            // and the backup is a duplicate of it. A rollback cut off after
-            // copying the new executable back to `staged` has the same three
-            // entries, but the root then holds the new bytes.
+            // Cut off after the backup copy and before replacement: the root
+            // still holds the old executable and the backup is a duplicate.
+            // A rollback cut off after copying the new executable back to
+            // `staged` has the same three entries, but the root then holds
+            // the new bytes.
             if exists(&staged) && exists(&backup) && same_contents(&current, &backup) {
                 if let Err(e) = fs::remove_file(&backup) {
                     failures.push(format!("{} could not be removed: {e}", backup.display()));
@@ -522,7 +549,7 @@ fn roll_back(layout: &Layout, names: &[String]) -> Vec<String> {
                 }
             }
             if exists(&backup) {
-                if let Err(e) = restore_exe(layout, &backup, &current) {
+                if let Err(e) = restore_exe(layout, &backup, &current, allow_retire) {
                     failures.push(format!("{} could not move back to {}: {e}", backup.display(), current.display()));
                 }
             }
@@ -543,12 +570,12 @@ fn roll_back(layout: &Layout, names: &[String]) -> Vec<String> {
     failures
 }
 
-fn undo(layout: &Layout, record: &mut SwapRecord) -> Vec<String> {
+fn undo(layout: &Layout, record: &mut SwapRecord, allow_retire: bool) -> Vec<String> {
     record.rolling_back = true;
     if let Err(e) = write_json(&layout.swap_record, record) {
         return vec![e];
     }
-    let failures = roll_back(layout, &record.names);
+    let failures = roll_back(layout, &record.names, allow_retire);
     if failures.is_empty() {
         let _ = fs::remove_file(&layout.swap_record);
     }
@@ -567,34 +594,132 @@ pub fn swap(
     helper_started: u64,
     self_check: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), SwapError> {
+    swap_with_admission(layout, version, helper_pid, helper_started, || Ok(()), self_check)
+}
+
+/// Writes the admission journal before checking for other application
+/// processes. New launches see the journal and cannot enter the install tree
+/// while the admission decision and swap are in flight.
+pub fn swap_with_admission(
+    layout: &Layout,
+    version: &str,
+    helper_pid: u32,
+    helper_started: u64,
+    admit: impl FnOnce() -> Result<(), String>,
+    self_check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), SwapError> {
+    swap_internal(layout, version, helper_pid, helper_started, None, admit, self_check)
+}
+
+/// Installs a prepared payload provisionally. The journal and backup remain
+/// until SYSTEM finalizes the same run after the new user session reports
+/// readiness. Any ordinary recovery of an unfinalized trial rolls it back.
+pub fn swap_installed_provisionally_with_admission(
+    layout: &Layout,
+    version: &str,
+    run_id: &str,
+    helper_pid: u32,
+    helper_started: u64,
+    admit: impl FnOnce() -> Result<(), String>,
+    self_check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), SwapError> {
+    swap_internal(layout, version, helper_pid, helper_started, Some(run_id.to_string()), admit, self_check)
+}
+
+fn swap_internal(
+    layout: &Layout,
+    version: &str,
+    helper_pid: u32,
+    helper_started: u64,
+    trial_run_id: Option<String>,
+    admit: impl FnOnce() -> Result<(), String>,
+    self_check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), SwapError> {
     if exists(&layout.swap_record) {
         return Err(SwapError::Incomplete("An earlier swap is not finished".to_string()));
     }
     let names = staged_names(&layout.staged).map_err(SwapError::RolledBack)?;
     let mut record = SwapRecord {
         version: version.to_string(),
+        created_at_ms: SystemTime::now().duration_since(UNIX_EPOCH)
+            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)).unwrap_or(0),
+        trial_run_id,
         helper_pid,
         helper_started,
         names,
         rolling_back: false,
     };
     write_json(&layout.swap_record, &record).map_err(SwapError::RolledBack)?;
-    let mut failure = record.names.iter().find_map(|name| place(layout, name).err());
+    let mut deferred = false;
+    let mut failure = match admit() {
+        Ok(()) => None,
+        Err(error) => {
+            deferred = true;
+            Some(error)
+        }
+    };
+    if failure.is_none() {
+        failure = record.names.iter().find_map(|name| place(layout, name).err());
+    }
     if failure.is_none() {
         if let Err(error) = self_check() {
             failure = Some(format!("The new version did not start: {error}"));
         }
     }
     let Some(failure) = failure else {
-        let _ = fs::remove_file(&layout.swap_record);
+        if record.trial_run_id.is_some() {
+            record.created_at_ms = SystemTime::now().duration_since(UNIX_EPOCH)
+                .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)).unwrap_or(0);
+            if let Err(error) = write_json(&layout.swap_record, &record) {
+                let allow_retire = record.trial_run_id.is_none();
+                let undone = undo(layout, &mut record, allow_retire);
+                return if undone.is_empty() {
+                    Err(SwapError::RolledBack(format!("Cannot record the completed trial: {error}")))
+                } else {
+                    Err(SwapError::Incomplete(format!("Cannot record the completed trial: {error}; {}", undone.join("; "))))
+                };
+            }
+        } else {
+            let _ = fs::remove_file(&layout.swap_record);
+        }
         return Ok(());
     };
-    let undone = undo(layout, &mut record);
+    let allow_retire = record.trial_run_id.is_none();
+    let undone = undo(layout, &mut record, allow_retire);
     if undone.is_empty() {
-        Err(SwapError::RolledBack(failure))
+        if deferred {
+            Err(SwapError::Deferred(failure))
+        } else {
+            Err(SwapError::RolledBack(failure))
+        }
     } else {
         Err(SwapError::Incomplete(format!("{failure}; {}", undone.join("; "))))
     }
+}
+
+/// Removes a completed installed trial journal after its terminal result was
+/// durably recorded. The caller owns backup and stage cleanup.
+pub fn finalize_installed_trial(layout: &Layout, run_id: &str) -> Result<String, String> {
+    let record: SwapRecord = read_json(&layout.swap_record).ok_or("Installed trial journal is missing or unreadable")?;
+    if record.trial_run_id.as_deref() != Some(run_id) || record.rolling_back {
+        return Err("Installed trial journal does not match the readiness request".into());
+    }
+    if record.names.iter().any(|name| exists(&layout.staged.join(name))) {
+        return Err("Installed trial payload is not fully in place".into());
+    }
+    fs::remove_file(&layout.swap_record).map_err(|e| format!("Cannot finalize the installed trial journal: {e}"))?;
+    Ok(record.version)
+}
+
+/// Rolls back an installed trial that did not reach durable GUI readiness.
+pub fn rollback_installed_trial(layout: &Layout, run_id: &str) -> Result<String, String> {
+    let mut record: SwapRecord = read_json(&layout.swap_record).ok_or("Installed trial journal is missing or unreadable")?;
+    if record.trial_run_id.as_deref() != Some(run_id) {
+        return Err("Installed trial journal does not match the rollback request".into());
+    }
+    let version = record.version.clone();
+    let failures = undo(layout, &mut record, false);
+    if failures.is_empty() { Ok(version) } else { Err(failures.join("; ")) }
 }
 
 /// What [`recover`] found and did.
@@ -618,6 +743,22 @@ pub enum Recovery {
 /// is the root's own one: a running new executable proves the swap placed
 /// it. `helper_alive` says whether the helper the record names still runs.
 pub fn recover(layout: &Layout, running: Option<&str>, helper_alive: impl FnOnce(&SwapRecord) -> bool) -> Recovery {
+    recover_with_retire(layout, running, helper_alive, true)
+}
+
+/// Recovers an installed trial from a SYSTEM process. The install executable
+/// is also the scheduled-task launcher, so rollback must keep it at the root
+/// throughout recovery.
+pub fn recover_installed(layout: &Layout, running: Option<&str>, helper_alive: impl FnOnce(&SwapRecord) -> bool) -> Recovery {
+    recover_with_retire(layout, running, helper_alive, false)
+}
+
+fn recover_with_retire(
+    layout: &Layout,
+    running: Option<&str>,
+    helper_alive: impl FnOnce(&SwapRecord) -> bool,
+    allow_retire: bool,
+) -> Recovery {
     let Some(mut record) = read_json::<SwapRecord>(&layout.swap_record) else {
         if exists(&layout.swap_record) {
             return Recovery::Incomplete("The swap record cannot be read".to_string());
@@ -629,11 +770,11 @@ pub fn recover(layout: &Layout, running: Option<&str>, helper_alive: impl FnOnce
     }
     let complete = !record.rolling_back && record.names.iter().all(|n| !exists(&layout.staged.join(n)));
     let started = layout.started_marker(&record.version).is_file() || running == Some(record.version.as_str());
-    if complete && started {
+    if record.trial_run_id.is_none() && complete && started {
         let _ = fs::remove_file(&layout.swap_record);
         return Recovery::Finished(record.version);
     }
-    let failures = undo(layout, &mut record);
+    let failures = undo(layout, &mut record, allow_retire);
     if failures.is_empty() {
         Recovery::RolledBack(record.version)
     } else {
@@ -824,6 +965,51 @@ mod tests {
     }
 
     #[test]
+    fn installed_admission_is_journaled_and_busy_installs_defer_without_moving_files() {
+        let t = tree();
+        let error = swap_with_admission(&t.layout, V, 0, 0, || {
+            assert!(t.layout.swap_record.is_file(), "the admission barrier precedes the process check");
+            Err("another app is using the install".into())
+        }, || panic!("a refused admission must not run the post-swap check"))
+        .unwrap_err();
+
+        assert_eq!(error, SwapError::Deferred("another app is using the install".into()));
+        assert!(!t.layout.swap_record.exists());
+        assert_eq!(read(t.root.join(MAIN_EXE)), "old exe");
+        assert_eq!(read(t.layout.staged.join(MAIN_EXE)), "new exe");
+    }
+
+    #[test]
+    fn installed_trial_keeps_backup_until_matching_readiness_commits() {
+        let t = tree();
+        let run_id = "0123456789abcdef0123456789abcdef";
+        swap_installed_provisionally_with_admission(
+            &t.layout, V, run_id, 0, 0, || Ok(()), || Ok(())
+        ).unwrap();
+
+        assert_eq!(read(t.root.join(MAIN_EXE)), "new exe");
+        assert_eq!(read(t.layout.backup.join(MAIN_EXE)), "old exe");
+        assert!(t.layout.swap_record.is_file());
+        assert!(finalize_installed_trial(&t.layout, "ffffffffffffffffffffffffffffffff").is_err());
+        assert!(t.layout.swap_record.is_file(), "a mismatched readiness signal cannot discard rollback state");
+        assert_eq!(finalize_installed_trial(&t.layout, run_id).unwrap(), V);
+        assert!(!t.layout.swap_record.exists());
+        assert_eq!(read(t.layout.backup.join(MAIN_EXE)), "old exe");
+    }
+
+    #[test]
+    fn an_uncommitted_installed_trial_is_rolled_back_during_recovery() {
+        let t = tree();
+        let run_id = "0123456789abcdef0123456789abcdef";
+        swap_installed_provisionally_with_admission(
+            &t.layout, V, run_id, 0, 0, || Ok(()), || Ok(())
+        ).unwrap();
+
+        assert_eq!(recover(&t.layout, Some(V), |_| false), Recovery::RolledBack(V.to_string()));
+        assert_old_tree(&t);
+    }
+
+    #[test]
     fn a_swap_keeps_the_color_profile_answer_and_every_root_entry_the_archive_does_not_carry() {
         let t = tree();
         let assent = t.root.join(crate::portable::PORTABLE_DATA_DIR).join(crate::portable::ICC_ASSENT_FILE);
@@ -902,6 +1088,8 @@ mod tests {
         let names = staged_names(&t.layout.staged).unwrap();
         let record = SwapRecord {
             version: V.to_string(),
+            created_at_ms: 0,
+            trial_run_id: None,
             helper_pid: 0,
             helper_started: 0,
             names: names.clone(),
@@ -973,7 +1161,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_rollback_under_the_running_new_executable_renames_it_aside_and_restores_the_old_one() {
+    fn a_rollback_under_the_running_new_executable_replaces_it_without_an_absent_path() {
         let t = tree();
         let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let new_exe = fs::read(system.join("System32").join("PING.EXE")).unwrap();
@@ -996,11 +1184,6 @@ mod tests {
         let mut record: SwapRecord = read_json(&t.layout.swap_record).unwrap();
         record.rolling_back = true;
         write_json(&t.layout.swap_record, &record).unwrap();
-        assert!(
-            replace_file(&t.layout.backup.join(MAIN_EXE), &t.root.join(MAIN_EXE)).is_err(),
-            "a running image cannot be replaced"
-        );
-
         let recovery = recover(&t.layout, Some(V), |_| false);
         assert_eq!(recovery, Recovery::RolledBack(V.to_string()));
         assert_eq!(read(t.root.join(MAIN_EXE)), "old exe");
@@ -1011,14 +1194,32 @@ mod tests {
         assert_eq!(read(t.layout.staged.join("engine").join("main.py")), "new engine");
         assert_eq!(fs::read_dir(&t.layout.backup).unwrap().count(), 0);
         assert!(!t.layout.swap_record.exists());
-        assert_eq!(fs::read_dir(&t.layout.retired).unwrap().count(), 1, "the running image was renamed aside");
-
-        t.layout.clear_retired();
-        assert!(t.layout.retired.exists(), "a running retired image stays");
+        assert!(!t.layout.retired.exists(), "atomic replacement does not retire the launcher");
         running.kill().unwrap();
         running.wait().unwrap();
-        t.layout.clear_retired();
-        assert!(!t.layout.retired.exists(), "a later start removes it");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_recovery_keeps_the_launcher_in_place_until_atomic_restore_can_finish() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let t = tree();
+        let names = begin(&t, false);
+        for name in &names { place(&t.layout, name).unwrap(); }
+        copy_durably(&t.root.join(MAIN_EXE), &t.layout.staged.join(MAIN_EXE), &t.layout.exe_copy).unwrap();
+        let mut record: SwapRecord = read_json(&t.layout.swap_record).unwrap();
+        record.rolling_back = true;
+        write_json(&t.layout.swap_record, &record).unwrap();
+
+        let running = fs::OpenOptions::new().read(true).share_mode(1).open(t.root.join(MAIN_EXE)).unwrap();
+        assert!(matches!(recover_installed(&t.layout, None, |_| false), Recovery::Incomplete(_)));
+        assert!(t.root.join(MAIN_EXE).is_file(), "the scheduled-task launcher remains at its fixed path");
+        assert!(t.layout.swap_record.is_file(), "the journal remains for a later recovery");
+        drop(running);
+
+        assert_eq!(recover_installed(&t.layout, None, |_| false), Recovery::RolledBack(V.to_string()));
+        assert_old_tree(&t);
     }
 
     #[test]

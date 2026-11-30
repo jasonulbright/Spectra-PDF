@@ -99,7 +99,11 @@ class TestReleaseContract:
             text = open(path, encoding="utf-8").read()
             assert "release-sources" not in text, path
             assert "corresponding source archives" not in text, path
-            assert "$files = @($installers) + @($portable)\n" in text, path
+            # The 176 release also checksums the signed uninstaller payload;
+            # the redo workflow adds it conditionally for staged-update builds.
+            # Keep asserting that the published file list starts with the
+            # installer and portable application artifacts.
+            assert "$files = @($installers) + @($portable)" in text, path
 
     def test_the_public_notice_states_the_as_built_mechanism(self):
         text = open(NOTICE, encoding="utf-8").read()

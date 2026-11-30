@@ -342,6 +342,9 @@ pub async fn set_shell_menu_enabled(enabled: bool) -> Result<ShellMenuStatus, St
 
 #[tauri::command]
 pub async fn set_shell_menu_language(lng: String) -> Result<(), String> {
+    if crate::update_trial_blocks_user_state_mutation() {
+        return Err("Explorer language is fenced until the update trial commits".to_string());
+    }
     set_language(&lng)
 }
 

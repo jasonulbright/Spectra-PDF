@@ -25,12 +25,14 @@ const RELEASE_ORIGINS: [&str; 3] = [
 pub enum Artifact {
     Installer,
     Portable,
+    Uninstaller,
 }
 
 const INSTALLER_SIGNED_PREFIX: &str = "Spectra PDF_";
 const INSTALLER_SIGNED_SUFFIX: &str = "_x64-setup.exe";
 const PORTABLE_PREFIX: &str = "spectrapdf-";
 const PORTABLE_SUFFIX: &str = "-portable.zip";
+const UNINSTALLER_SUFFIX: &str = "-uninstall.exe";
 
 impl Artifact {
     /// The `platforms` key of latest.json whose `signature` signs this artifact.
@@ -38,6 +40,7 @@ impl Artifact {
         match self {
             Artifact::Installer => "windows-x86_64",
             Artifact::Portable => "windows-x86_64-portable",
+            Artifact::Uninstaller => "windows-x86_64-uninstall",
         }
     }
 
@@ -47,6 +50,7 @@ impl Artifact {
         match self {
             Artifact::Installer => format!("Spectra.PDF_{version}{INSTALLER_SIGNED_SUFFIX}"),
             Artifact::Portable => format!("{PORTABLE_PREFIX}{version}{PORTABLE_SUFFIX}"),
+            Artifact::Uninstaller => format!("{PORTABLE_PREFIX}{version}{UNINSTALLER_SUFFIX}"),
         }
     }
 
@@ -57,6 +61,7 @@ impl Artifact {
                 format!("{INSTALLER_SIGNED_PREFIX}{version}{INSTALLER_SIGNED_SUFFIX}")
             }
             Artifact::Portable => self.asset_name(version),
+            Artifact::Uninstaller => self.asset_name(version),
         }
     }
 
@@ -66,6 +71,7 @@ impl Artifact {
         let (prefix, suffix) = match self {
             Artifact::Installer => (INSTALLER_SIGNED_PREFIX, INSTALLER_SIGNED_SUFFIX),
             Artifact::Portable => (PORTABLE_PREFIX, PORTABLE_SUFFIX),
+            Artifact::Uninstaller => (PORTABLE_PREFIX, UNINSTALLER_SUFFIX),
         };
         let version = Version::parse(name.strip_prefix(prefix)?.strip_suffix(suffix)?)?;
         (self.signed_name(version) == name).then_some(version)
@@ -76,6 +82,7 @@ impl Artifact {
         match self {
             Artifact::Installer => 2 * 1024 * 1024 * 1024,
             Artifact::Portable => 4 * 1024 * 1024 * 1024,
+            Artifact::Uninstaller => 2 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -163,6 +170,10 @@ mod tests {
             source.asset_url(Artifact::Portable, v("2026.1101.160")),
             "https://github.com/jasonulbright/Spectra-PDF/releases/download/v2026.1101.160/spectrapdf-2026.1101.160-portable.zip"
         );
+        assert_eq!(
+            source.asset_url(Artifact::Uninstaller, v("2026.1101.160")),
+            "https://github.com/jasonulbright/Spectra-PDF/releases/download/v2026.1101.160/spectrapdf-2026.1101.160-uninstall.exe"
+        );
     }
 
     #[test]
@@ -175,6 +186,10 @@ mod tests {
             Artifact::Portable.signed_name(v("2026.1014.156")),
             "spectrapdf-2026.1014.156-portable.zip"
         );
+        assert_eq!(
+            Artifact::Uninstaller.signed_name(v("2026.1014.156")),
+            "spectrapdf-2026.1014.156-uninstall.exe"
+        );
     }
 
     #[test]
@@ -185,6 +200,10 @@ mod tests {
         );
         assert_eq!(
             Artifact::Portable.version_of_signed_name("spectrapdf-2026.1014.156-portable.zip"),
+            Some(v("2026.1014.156"))
+        );
+        assert_eq!(
+            Artifact::Uninstaller.version_of_signed_name("spectrapdf-2026.1014.156-uninstall.exe"),
             Some(v("2026.1014.156"))
         );
         for name in [

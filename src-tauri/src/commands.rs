@@ -2370,6 +2370,12 @@ pub async fn request_quit(
     window: tauri::WebviewWindow,
     relaunch: Option<bool>,
 ) -> Result<QuitRequestResult, String> {
+    let clicked_at_ms = crate::updates::take_restart_click_time(&app);
+    let requested_at_ms = if relaunch == Some(true) {
+        if clicked_at_ms == 0 { crate::updates::system::trial_clock_ms() } else { clicked_at_ms }
+    } else {
+        0
+    };
     let peers: Vec<String> = crate::app_windows::app_window_labels(&app)
         .into_iter()
         .filter(|l| l != window.label())
@@ -2393,7 +2399,7 @@ pub async fn request_quit(
     // The request is bound to this quit's seal: a cancel lifts the seal, and
     // the final exit relaunches only while the seal is still this quit's.
     if matches!(sequenced, Ok(true)) && relaunch == Some(true) {
-        crate::updates::request_relaunch_for(&app, session_id);
+        crate::updates::request_relaunch_for(&app, session_id, requested_at_ms);
     }
     match sequenced {
         Ok(proceed) => Ok(QuitRequestResult {
@@ -2590,6 +2596,9 @@ fn load_startup_config_at(config_path: &Path, unreadable: &UnreadableRecords) ->
 /// it exists to prevent has already happened by then.
 #[tauri::command]
 pub async fn set_start_minimized(app: AppHandle, enabled: bool) -> Result<(), String> {
+    if crate::update_trial_blocks_user_state_mutation() {
+        return Err("Startup preferences are fenced until the update trial commits".to_string());
+    }
     write_startup_flag(&app, "startMinimized", enabled)
 }
 
@@ -2598,6 +2607,9 @@ pub async fn set_start_minimized(app: AppHandle, enabled: bool) -> Result<(), St
 /// exists to be asked.
 #[tauri::command]
 pub async fn set_restore_windows_on_launch(app: AppHandle, enabled: bool) -> Result<(), String> {
+    if crate::update_trial_blocks_user_state_mutation() {
+        return Err("Startup preferences are fenced until the update trial commits".to_string());
+    }
     write_startup_flag(&app, "restoreWindowsOnLaunch", enabled)
 }
 

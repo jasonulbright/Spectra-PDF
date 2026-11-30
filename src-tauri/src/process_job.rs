@@ -9,38 +9,61 @@ pub fn contain(pid: u32) -> Result<Option<ProcessJob>, String> {
 }
 
 impl ProcessJob {
+    fn new(name: windows::core::PCWSTR, attributes: Option<*const windows::Win32::Security::SECURITY_ATTRIBUTES>) -> Result<Self, String> {
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        let job = Self(unsafe { CreateJobObjectW(attributes, name) }.map_err(|e| e.to_string())?.0 as usize);
+        if !name.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return Err("The update job name is already in use".into());
+        }
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            SetInformationJobObject(
+                job.handle(), JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        }.map_err(|e| e.to_string())?;
+        Ok(job)
+    }
+
+    pub(crate) fn create_trial(name: windows::core::PCWSTR, attributes: &windows::Win32::Security::SECURITY_ATTRIBUTES) -> Result<Self, String> {
+        Self::new(name, Some(attributes))
+    }
+
+    pub(crate) fn open_trial(name: windows::core::PCWSTR) -> Result<Option<Self>, String> {
+        use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+        use windows::Win32::System::JobObjects::OpenJobObjectW;
+        const JOB_OBJECT_QUERY: u32 = 0x0004;
+        const JOB_OBJECT_TERMINATE: u32 = 0x0008;
+        match unsafe { OpenJobObjectW(JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE, false, name) } {
+            Ok(handle) => Ok(Some(Self(handle.0 as usize))),
+            Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    pub(crate) fn handle(&self) -> HANDLE {
+        HANDLE(self.0 as *mut _)
+    }
+
     /// Attach to an already running process. Descendants created before this
     /// call are not captured; use `spawn` when the child can create them early.
     pub fn attach(pid: u32) -> Result<Self, String> {
-        use std::ffi::c_void;
         use windows::core::PCWSTR;
-        use windows::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
+        use windows::Win32::System::JobObjects::AssignProcessToJobObject;
         use windows::Win32::System::Threading::{
             OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
         };
         unsafe {
-            let job = Self(
-                CreateJobObjectW(None, PCWSTR::null())
-                    .map_err(|e| e.to_string())?
-                    .0 as usize,
-            );
-            let handle = HANDLE(job.0 as *mut c_void);
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
-                std::mem::size_of_val(&limits) as u32,
-            )
-            .map_err(|e| e.to_string())?;
+            let job = Self::new(PCWSTR::null(), None)?;
             let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
                 .map_err(|e| e.to_string())?;
-            let assigned = AssignProcessToJobObject(handle, process);
+            let assigned = AssignProcessToJobObject(job.handle(), process);
             let _ = CloseHandle(process);
             assigned.map_err(|e| e.to_string())?;
             Ok(job)
@@ -65,7 +88,7 @@ impl ProcessJob {
             Ok(job) => job,
             Err(error) => {
                 let _ = child.kill();
-                let _ = child.wait();
+                wait_for_failed_spawn(&child);
                 return Err(std::io::Error::other(format!(
                     "could not contain the child process: {error}"
                 )));
@@ -74,13 +97,19 @@ impl ProcessJob {
         if let Err(error) = resume_initial_thread(child.id()) {
             drop(job);
             let _ = child.kill();
-            let _ = child.wait();
+            wait_for_failed_spawn(&child);
             return Err(std::io::Error::other(format!(
                 "could not resume the contained child process: {error}"
             )));
         }
         Ok((child, job))
     }
+}
+
+fn wait_for_failed_spawn(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 5_000); }
 }
 
 fn resume_initial_thread(pid: u32) -> Result<(), String> {
@@ -162,6 +191,26 @@ impl ProcessJob {
                 _ => std::thread::sleep(std::time::Duration::from_millis(100)),
             }
         }
+    }
+
+    /// Preserve the contained processes after a successful trial. A failed
+    /// trial keeps kill-on-close enabled so waiter loss ends the candidate.
+    pub fn disarm_kill_on_close(&self) -> Result<(), String> {
+        use std::ffi::c_void;
+        use windows::Win32::System::JobObjects::{
+            SetInformationJobObject, JobObjectExtendedLimitInformation,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = Default::default();
+        unsafe {
+            SetInformationJobObject(
+                HANDLE(self.0 as *mut _),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        }.map_err(|e| format!("Cannot release the successful update trial job: {e}"))
     }
 }
 
@@ -391,6 +440,23 @@ mod tests {
             marker.exists(),
             "the control descendant should remain outside a job attached after it started"
         );
+    }
+
+    #[test]
+    fn disarmed_success_job_leaves_the_candidate_running() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["process_job::tests::child_waits", "--ignored", "--nocapture"])
+            .env("SPECTRA_TEST_JOB_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut child, job) = ProcessJob::spawn(command, 0).unwrap();
+        job.disarm_kill_on_close().unwrap();
+        drop(job);
+        assert!(child.try_wait().unwrap().is_none(), "the candidate survives release of the trial job");
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]

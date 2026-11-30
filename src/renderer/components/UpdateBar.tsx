@@ -111,7 +111,11 @@ export function UpdateBar({ checkSignal = 0, onRestart }: UpdateBarProps): React
     void runInstallClick(deps);
   }, [deps]);
 
-  const restart = useCallback(async () => {
+  const restart = useCallback(async (event: React.MouseEvent<HTMLButtonElement>) => {
+    // Capture the event's age on the renderer's monotonic clock. Rust converts
+    // this duration to the same system tick used by the updater and candidate.
+    const clickAgeMs = Math.max(0, Math.floor(performance.now() - event.timeStamp));
+    await updates.beginRestartMeasurement(clickAgeMs).catch(() => {});
     await onRestart();
   }, [onRestart]);
 
@@ -167,7 +171,7 @@ export function UpdateBar({ checkSignal = 0, onRestart }: UpdateBarProps): React
       {view.kind === 'ready' && (
         <>
           <span className="text-blue-200">{tChrome('dialog.update.ready')}</span>
-          <button data-testid="update-restart" onClick={() => void restart()} className={primaryClass}>
+          <button data-testid="update-restart" onClick={(event) => void restart(event)} className={primaryClass}>
             {tChrome('dialog.update.restartNow')}
           </button>
           {dismissButton}

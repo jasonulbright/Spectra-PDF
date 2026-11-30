@@ -49,10 +49,17 @@ describe('Restart now', () => {
   it('asks the quit itself to relaunch and arms nothing before it', () => {
     const bar = parse('src/renderer/components/UpdateBar.tsx');
     const restart = useCallbackBody(bar, 'restart');
-    expect(callsIn(restart.body).map((call) => calleePath(call.expression))).toEqual(['onRestart']);
+    expect(callsIn(restart.body).map((call) => calleePath(call.expression))).toEqual([
+      'Math.max',
+      'Math.floor',
+      'performance.now',
+      null,
+      'updates.beginRestartMeasurement',
+      'onRestart',
+    ]);
 
     const bridge = readFileSync(resolve(process.cwd(), 'src/renderer/lib/tauri-bridge.ts'), 'utf8');
-    expect(bridge).not.toContain('update_restart');
+    expect(bridge).not.toContain("'update_restart'");
 
     const app = parse('src/renderer/App.tsx');
     const restartForUpdate = useCallbackBody(app, 'restartForUpdate');

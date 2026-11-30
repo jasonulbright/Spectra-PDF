@@ -1,5 +1,27 @@
 import { platformCapability } from './platform-capabilities';
 import { app } from './tauri-bridge';
+import { dispatchEngineRequest } from '../hooks/useEngine';
+import { commitUpdateTrialStartup } from './update-trial-startup';
+
+export async function confirmTrialAfterUsablePing(
+  getRunId: () => Promise<string | null> = () => app.updateTrialRunId(),
+  ping: () => Promise<unknown> = () => dispatchEngineRequest('ping', {}),
+  confirm: () => Promise<boolean> = () => app.confirmUpdateTrial(),
+): Promise<void> {
+  const runId = await getRunId();
+  if (!runId) return;
+  // A painted shell alone is not a usable app. The interactive engine must
+  // answer before SYSTEM is allowed to discard the old installed payload.
+  await ping();
+  const committed = await confirm();
+  if (!committed) throw new Error(`Update trial ${runId} was not committed`);
+  commitUpdateTrialStartup();
+}
+
+async function notifyFirstPaint(): Promise<void> {
+  await app.rendererReady();
+  await confirmTrialAfterUsablePing();
+}
 
 /**
  * Tell the backend this window has painted its first laid-out frame.
@@ -20,7 +42,7 @@ import { app } from './tauri-bridge';
  */
 export function signalFirstPaint(
   schedule: (cb: () => void) => void = scheduleFrame,
-  notify: () => Promise<unknown> = () => app.rendererReady(),
+  notify: () => Promise<unknown> = notifyFirstPaint,
 ): void {
   schedule(() => {
     schedule(() => {

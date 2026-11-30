@@ -55,6 +55,7 @@ import { ConfirmDialog, ConfirmResult } from './components/ConfirmDialog';
 import { createConfirmQueue } from './lib/confirm-queue';
 import { createUnlockPrompts, type UnlockPrompt } from './lib/unlock-prompts';
 import { reportLaunch } from './lib/launch-notices';
+import { afterUpdateTrialCommit } from './lib/update-trial-startup';
 import { PasswordDialog } from './components/PasswordDialog';
 import { copyBlock, selectionPageIds } from './lib/copy-permission';
 import {
@@ -639,18 +640,23 @@ function AppContent(): React.ReactElement {
   // A launch that corrected a "Start with Windows" entry, or found a record it
   // could not read, did so before any window existed; it reports here.
   useEffect(() => {
-    void reportLaunch({
-      startupEntryNotice: () => app.startupEntryNotice(),
-      explorerMenuRepairNotice: () =>
-        platformCapability('explorerMenu') ? shellMenu.repairNotice() : Promise.resolve(''),
-      takeUnreadableRecords: () => app.takeUnreadableRecords(),
-      saveStartupFlags: () => {
-        const settings = getSettings();
-        app.setStartMinimized(settings.startMinimized && platformCapability('trayResidency')).catch(() => {});
-        app.setRestoreWindowsOnLaunch(settings.restoreWindowsOnLaunch).catch(() => {});
-      },
-      showNotice,
+    let active = true;
+    const cancel = afterUpdateTrialCommit(() => {
+      if (!active) return;
+      void reportLaunch({
+        startupEntryNotice: () => app.startupEntryNotice(),
+        explorerMenuRepairNotice: () =>
+          platformCapability('explorerMenu') ? shellMenu.repairNotice() : Promise.resolve(''),
+        takeUnreadableRecords: () => app.takeUnreadableRecords(),
+        saveStartupFlags: () => {
+          const settings = getSettings();
+          app.setStartMinimized(settings.startMinimized && platformCapability('trayResidency')).catch(() => {});
+          app.setRestoreWindowsOnLaunch(settings.restoreWindowsOnLaunch).catch(() => {});
+        },
+        showNotice,
+      });
     });
+    return () => { active = false; cancel(); };
   }, [showNotice]);
 
   // The File Explorer verb labels follow the app's UI language, so the shell
@@ -659,6 +665,8 @@ function AppContent(): React.ReactElement {
   useEffect(() => {
     if (!platformCapability('explorerMenu')) return;
     let reported = false;
+    let active = true;
+    let listening = false;
     const sync = (lng: string) => {
       if (!SHIPPED_LOCALES.includes(lng)) return;
       shellMenu.setLanguage(lng).catch((err: unknown) => {
@@ -670,9 +678,18 @@ function AppContent(): React.ReactElement {
         );
       });
     };
-    sync(i18next.language);
-    i18next.on('languageChanged', sync);
-    return () => { i18next.off('languageChanged', sync); };
+    const start = () => {
+      if (!active) return;
+      sync(i18next.language);
+      i18next.on('languageChanged', sync);
+      listening = true;
+    };
+    const cancel = afterUpdateTrialCommit(start);
+    return () => {
+      active = false;
+      cancel();
+      if (listening) i18next.off('languageChanged', sync);
+    };
   }, [showNotice]);
 
   /** A refusal that has somewhere to send the user: the affirmative button

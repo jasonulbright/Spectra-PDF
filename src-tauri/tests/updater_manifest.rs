@@ -18,8 +18,8 @@
 //! variables; unset, that test returns and only the fixture tests run. A
 //! platform named `linux-*` takes its url and signature from the `_LINUX_`
 //! variables (the AppImage), `windows-x86_64-portable` from the `_PORTABLE_`
-//! variables (the portable archive), every other platform from the
-//! installer's.
+//! variables (the portable archive), and `windows-x86_64-uninstall` from
+//! the `_UNINSTALLER_` variables. The base Windows entries use the installer's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -38,6 +38,9 @@ const LINUX_SIGNATURE_FILE_ENV: &str = "SPECTRAPDF_UPDATER_LINUX_SIGNATURE_FILE"
 const PORTABLE_URL_ENV: &str = "SPECTRAPDF_UPDATER_PORTABLE_URL";
 const PORTABLE_SIGNATURE_FILE_ENV: &str = "SPECTRAPDF_UPDATER_PORTABLE_SIGNATURE_FILE";
 const PORTABLE_PLATFORM: &str = "windows-x86_64-portable";
+const UNINSTALLER_URL_ENV: &str = "SPECTRAPDF_UPDATER_UNINSTALLER_URL";
+const UNINSTALLER_SIGNATURE_FILE_ENV: &str = "SPECTRAPDF_UPDATER_UNINSTALLER_SIGNATURE_FILE";
+const UNINSTALLER_PLATFORM: &str = "windows-x86_64-uninstall";
 
 /// What one platform entry must carry: the asset url, its signature, and the
 /// artifact's name for the refusal message.
@@ -335,6 +338,12 @@ fn verifies_the_manifest_named_by_the_environment() {
                 url: env(PORTABLE_URL_ENV),
                 signature: read(Path::new(&env(PORTABLE_SIGNATURE_FILE_ENV))).trim().to_string(),
                 artifact: "portable archive",
+            }
+        } else if name == UNINSTALLER_PLATFORM {
+            Target {
+                url: env(UNINSTALLER_URL_ENV),
+                signature: read(Path::new(&env(UNINSTALLER_SIGNATURE_FILE_ENV))).trim().to_string(),
+                artifact: "installed update uninstaller",
             }
         } else if name.starts_with("linux-") {
             Target {

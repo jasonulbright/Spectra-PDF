@@ -2,6 +2,7 @@ import { adoptStyleNonce } from './lib/style-nonce';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
+import { app } from './lib/tauri-bridge';
 import { initBackdrop } from './lib/backdrop';
 import { loadPlatformCapabilities } from './lib/platform-capabilities';
 import { watchWindowCompose } from './lib/compose-settle';
@@ -10,6 +11,7 @@ import { stampInitialTheme } from './lib/theme-boot';
 import { installEditingMarker } from './lib/editing-marker';
 import { warmPdfWorker } from './lib/pdfRenderer';
 import { i18nReady } from './i18n'; // Initializes i18next before anything renders a string
+import { initializeUpdateTrialStartup } from './lib/update-trial-startup';
 import './styles.css';
 
 // The shell CSS keys on BOTH [data-theme] and [data-backdrop], so both are
@@ -65,7 +67,17 @@ stampInitialTheme();
 // resolve their platform-bound entries against it, and an entry must never
 // appear and then vanish. The UI language's catalog is waited for in the
 // same breath, so the first frame is already in that language.
-void Promise.all([initBackdrop(), loadPlatformCapabilities(), i18nReady]).finally(() => {
+void Promise.all([
+  initBackdrop(),
+  loadPlatformCapabilities(),
+  i18nReady,
+  app.updateTrialRunId().catch(() => null),
+]).then(([, , , trialRunId]) => {
+  // The update candidate uses the real WebView2 profile to prove it can boot,
+  // but its startup writes must not escape until the SYSTEM commit is durable.
+  // If the browser cannot fence its storage, leave this candidate unready so
+  // SYSTEM rolls it back with the old profile untouched.
+  initializeUpdateTrialStartup(trialRunId, window.localStorage);
   const root = createRoot(document.getElementById('root')!);
   root.render(
     <>
@@ -74,4 +86,6 @@ void Promise.all([initBackdrop(), loadPlatformCapabilities(), i18nReady]).finall
       <ComposeSettle />
     </>,
   );
+}).catch((error: unknown) => {
+  console.error('The app could not initialize its update-trial storage fence:', error);
 });

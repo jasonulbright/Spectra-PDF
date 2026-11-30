@@ -1,9 +1,9 @@
 name: Release
 
 # Tag a version (e.g. v0.9.0) to build, sign, verify, and publish a GitHub
-# release. Assets land on a DRAFT; the verification gates run against the
-# uploaded assets; the last step of the job undrafts. A failed gate leaves a
-# draft nobody can download. The updater manifest (latest.json) is generated
+# release candidate. Assets land on a DRAFT; the verification gates run against
+# the uploaded assets; the workflow leaves it as a draft for Windows lab
+# migration testing. The updater manifest (latest.json) is generated
 # and signed automatically by tauri-action because the updater is configured
 # with a pubkey and bundle.createUpdaterArtifacts is enabled; a release that
 # ships Linux packages adds the linux-x86_64 entry after it.
@@ -515,6 +515,12 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
 
+      - name: Configure the installed update inventory
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable-zip.ps1 -WriteInstalledUpdateConfig
+
       # OIDC: the job's id-token is exchanged for an Azure token through the
       # app registration's federated credential, which is scoped to this
       # environment. No client secret exists to leak or rotate.
@@ -541,9 +547,9 @@ jobs:
           Write-Host "signing-service token cached, expires_on: $($token.expires_on)"
 
       # DRAFT FIRST. Every asset lands on a draft release, every gate below
-      # runs against the uploaded assets, and the final step is the only one
-      # that undrafts. A gate that fails leaves the draft in place (nothing is
-      # downloadable, latest.json is not served) for forward-only remediation;
+      # runs against the uploaded assets and the final step confirms the draft
+      # publication hold. A gate that fails leaves the draft in place (nothing
+      # is downloadable, latest.json is not served) for forward-only remediation;
       # the order is enforced by tests/test_ci_capability_setup.py.
       - name: Build, sign, and upload to a draft release
         id: draft
@@ -568,6 +574,7 @@ jobs:
           releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: true
           prerelease: false
+          args: --config src-tauri/target/installed-update/tauri.conf.json
 
       # The bundler discards the sign command's stdout and stderr and reports
       # only "failed to run powershell", so the script's own log is the only
@@ -676,7 +683,7 @@ jobs:
         # Tauri restores its unsigned build output after NSIS; read the signed
         # app from the completed installer. All three signatures gate BEFORE
         # portable compression, with no fourth signing-service call.
-        run: powershell -ExecutionPolicy Bypass -File scripts/build-portable-zip.ps1 -ExpectSigned
+        run: powershell -ExecutionPolicy Bypass -File scripts/build-portable-zip.ps1 -ExpectSigned -IncludeInstalledUpdateArtifacts
         shell: pwsh
 
       # The gate the design calls for: the zip's tree, compared entry by entry
@@ -684,7 +691,7 @@ jobs:
       # construction, and this proves the construction on every release rather
       # than assuming it.
       - name: Verify the portable tree against the installer's staging
-        run: powershell -ExecutionPolicy Bypass -File scripts/build-portable-zip.ps1 -ExpectSigned -Verify src-tauri/target/release/bundle/portable/tree.staging
+        run: powershell -ExecutionPolicy Bypass -File scripts/build-portable-zip.ps1 -ExpectSigned -IncludeInstalledUpdateArtifacts -Verify src-tauri/target/release/bundle/portable/tree.staging
         shell: pwsh
 
       - name: Portable payload notice map covers every declared resource
@@ -736,6 +743,20 @@ jobs:
           python -I scripts/verify_minisign.py --public-key-from-conf src-tauri/tauri.conf.json --signature-file "$($zips[0].FullName).sig" --file $zips[0].FullName --expect-file $zips[0].Name
           if ($LASTEXITCODE -ne 0) { throw "the portable zip's updater signature does not verify (exit $LASTEXITCODE)" }
 
+      - name: Sign and verify the installed update uninstaller
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $uninstaller = Get-Item -LiteralPath "src-tauri/target/release/bundle/portable/spectrapdf-$version-uninstall.exe"
+          $sig = "$($uninstaller.FullName).sig"
+          if (Test-Path -LiteralPath $sig) { Remove-Item -LiteralPath $sig -Force }
+          npx tauri signer sign --password= $uninstaller.FullName
+          if ($LASTEXITCODE -ne 0) { throw "uninstaller signing failed (exit $LASTEXITCODE)" }
+          python -I scripts/verify_minisign.py --public-key-from-conf src-tauri/tauri.conf.json --signature-file $sig --file $uninstaller.FullName --expect-file $uninstaller.Name
+          if ($LASTEXITCODE -ne 0) { throw "the uninstaller's updater signature does not verify (exit $LASTEXITCODE)" }
+
       # The shipped tree itself, after both containers are assembled: a
       # `resources` directory entry is copied whole, so an engine source tree
       # carrying ignored __pycache__ would put cached bytecode in the installer
@@ -765,9 +786,11 @@ jobs:
         run: |
           $zips = @(Get-ChildItem "src-tauri/target/release/bundle/portable" -Filter "*-portable.zip" -ErrorAction Stop)
           if ($zips.Count -ne 1) { throw "expected one portable zip, found $($zips.Count)" }
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $uninstaller = Get-Item -LiteralPath "src-tauri/target/release/bundle/portable/spectrapdf-$version-uninstall.exe"
           $repo = "${{ github.repository }}"
           $assets = @(gh api "repos/$repo/releases/$env:RELEASE_ID/assets?per_page=100" | ConvertFrom-Json)
-          foreach ($file in $zips) {
+          foreach ($file in (@($zips) + $uninstaller)) {
             foreach ($stale in @($assets | Where-Object name -ceq $file.Name)) {
               gh api --method DELETE "repos/$repo/releases/assets/$($stale.id)"
               if ($LASTEXITCODE -ne 0) { throw "failed to replace $($file.Name)" }
@@ -835,7 +858,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ steps.draft.outputs.releaseId }}
-        run: pwsh -NoProfile -File scripts/add-portable-updater-entry.ps1 -Repo "${{ github.repository }}" -ReleaseId $env:RELEASE_ID -Tag "${{ github.ref_name }}"
+        run: pwsh -NoProfile -File scripts/add-portable-updater-entry.ps1 -Repo "${{ github.repository }}" -ReleaseId $env:RELEASE_ID -Tag "${{ github.ref_name }}" -IncludeInstalledUpdateArtifacts
 
       # The portable zip carries no Authenticode signature, so the published
       # checksum is how a user confirms a downloaded file is the file this workflow built.
@@ -851,7 +874,9 @@ jobs:
           if (-not $installers) { throw "no installer found in $bundle to checksum" }
           $portable = @(Get-ChildItem "src-tauri/target/release/bundle/portable" -Filter "*-portable.zip" -ErrorAction Stop)
           if ($portable.Count -ne 1) { throw "expected one portable zip to checksum, found $($portable.Count)" }
-          $files = @($installers) + @($portable)
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $uninstaller = Get-Item -LiteralPath "src-tauri/target/release/bundle/portable/spectrapdf-$version-uninstall.exe"
+          $files = @($installers) + @($portable) + $uninstaller
           if ($env:LINUX_DIR) {
             . ./scripts/linux-release-assets.ps1
             $files += @((Get-LinuxReleaseAssets -Directory $env:LINUX_DIR -Version ("${{ github.ref_name }}" -creplace '^v','')).Checksummed)
@@ -889,16 +914,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ steps.draft.outputs.releaseId }}
-        run: pwsh -NoProfile -File scripts/verify-release-draft.ps1 -Repo "${{ github.repository }}" -ReleaseId $env:RELEASE_ID -Tag "${{ github.ref_name }}" -ExpectPortableEntry -ExpectSigned ${{ needs.verify.outputs.linux == 'true' && '-LinuxDir src-tauri/target/release/bundle/linux' || '' }}
+        run: pwsh -NoProfile -File scripts/verify-release-draft.ps1 -Repo "${{ github.repository }}" -ReleaseId $env:RELEASE_ID -Tag "${{ github.ref_name }}" -ExpectPortableEntry -ExpectInstalledUpdateArtifacts -ExpectSigned ${{ needs.verify.outputs.linux == 'true' && '-LinuxDir src-tauri/target/release/bundle/linux' || '' }}
 
-      # The ONLY step that makes anything public. Must stay last.
-      - name: Publish the release
+      # Deliberate publication hold until the signed candidate passes the
+      # 175-to-176 Windows lab migration.
+      - name: Keep the verified candidate as a draft for lab migration testing
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ steps.draft.outputs.releaseId }}
         run: |
           $repo = "${{ github.repository }}"
-          $release = gh api --method PATCH "repos/$repo/releases/$env:RELEASE_ID" -F draft=false -F prerelease=false | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $release.draft) { throw "release $env:RELEASE_ID did not publish" }
-          Write-Host "published $($release.html_url)"
+          $release = gh api "repos/$repo/releases/$env:RELEASE_ID" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $release.draft) { throw "release $env:RELEASE_ID is not held as a draft" }
+          Write-Host "verified $($release.html_url) remains a draft for lab migration testing"

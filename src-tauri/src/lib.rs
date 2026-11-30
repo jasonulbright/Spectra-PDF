@@ -109,6 +109,7 @@ pub(crate) fn native_path(path: &'static str) -> &'static str {
     Box::leak(path[2..].replace('\\', "/").into_boxed_str())
 }
 
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -118,6 +119,18 @@ use tauri::{
 
 /// When true, the app is exiting for real — don't prevent exit.
 pub static QUITTING: AtomicBool = AtomicBool::new(false);
+/// SYSTEM acknowledged readiness and asked the hidden trial to close.
+pub static UPDATE_TRIAL_EXITING: AtomicBool = AtomicBool::new(false);
+
+struct DeferredTrialLaunch {
+    initial_args: Vec<String>,
+    later_args: Vec<Vec<String>>,
+    restore_windows: bool,
+    show_windows: bool,
+    e2e: bool,
+}
+
+static DEFERRED_TRIAL_LAUNCH: OnceLock<Mutex<Option<DeferredTrialLaunch>>> = OnceLock::new();
 
 /// Mica exists from Windows 11 (build 22000; window-vibrancy uses the
 /// documented backdrop API from 22523 and a fallback attribute below it).
@@ -207,6 +220,68 @@ fn route_launch_args(app: &tauri::AppHandle, args: &[String]) {
     }
 }
 
+fn activate_launch_side_effects(app: &tauri::AppHandle, args: &[Vec<String>], restore_windows: bool, show_windows: bool, e2e: bool) {
+    std::thread::spawn(scratch::reclaim_at_startup);
+    engine_writes::spawn_watcher(app);
+    updates::on_launch(app);
+    if args.iter().any(|argv| shell_action::arg_value(argv).is_some()) {
+        shell_action::record_launch_identity();
+    }
+    commands::refresh_startup_entry_at_launch(app);
+    if commands::PlatformCapabilities::current().explorer_menu && !e2e {
+        shell_menu::repair_at_launch(app);
+    }
+    session::apply_launch(app, restore_windows, e2e, show_windows);
+    watchers::start_all(app);
+    if commands::PlatformCapabilities::current().virtual_printer {
+        print_to_pdf::start_listener(app);
+    }
+    for argv in args { route_launch_args(app, argv); }
+}
+
+pub(crate) fn activate_update_trial_launch(app: tauri::AppHandle) {
+    let launch = DEFERRED_TRIAL_LAUNCH
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(launch) = launch {
+        let mut args = vec![launch.initial_args];
+        args.extend(launch.later_args);
+        activate_launch_side_effects(&app, &args, launch.restore_windows, launch.show_windows, launch.e2e);
+        session::finish_update_trial_session_restore(&app);
+    }
+}
+
+pub(crate) fn update_trial_blocks_user_state_mutation() -> bool {
+    #[cfg(windows)]
+    { updates::system::trial_blocks_input() }
+    #[cfg(not(windows))]
+    { false }
+}
+
+fn defer_trial_launch(args: Vec<String>, restore_windows: bool, show_windows: bool, e2e: bool) {
+    session::begin_update_trial_session_restore();
+    *DEFERRED_TRIAL_LAUNCH
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(DeferredTrialLaunch {
+        initial_args: args,
+        later_args: Vec::new(),
+        restore_windows,
+        show_windows,
+        e2e,
+    });
+}
+
+fn queue_trial_launch_args(args: Vec<String>) {
+    if let Some(lock) = DEFERRED_TRIAL_LAUNCH.get() {
+        if let Some(launch) = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
+            launch.later_args.push(args);
+        }
+    }
+}
+
 /// When true, the binary is running under end-to-end test control:
 /// single-instance hijacking and tray-persistence are disabled so each WDIO
 /// session gets a clean launch and exit. Enabled via the SPECTRAPDF_E2E
@@ -279,11 +354,6 @@ pub fn run() {
     // process later builds.
     portable::apply_webview_user_data();
 
-    let launch_args: Vec<String> = std::env::args().collect();
-    if shell_action::arg_value(&launch_args).is_some() {
-        shell_action::record_launch_identity();
-    }
-
     let e2e = is_e2e_mode();
 
     let mut builder = tauri::Builder::default()
@@ -334,6 +404,11 @@ pub fn run() {
     if !e2e {
         builder = builder.plugin(
             tauri_plugin_single_instance::init(|app, argv, _cwd| {
+                #[cfg(windows)]
+                if updates::system::trial_blocks_input() {
+                    queue_trial_launch_args(argv);
+                    return;
+                }
                 // Second instance launched — forward file args to existing window
                 let files: Vec<String> = argv
                     .iter()
@@ -435,6 +510,8 @@ pub fn run() {
             commands::get_window_backdrop,
             commands::platform_capabilities,
             app_windows::renderer_ready,
+            app_windows::confirm_update_trial,
+            app_windows::update_trial_run_id,
             app_windows::settle_window_compose,
             commands::append_operation_log,
             commands::move_file_creating_dirs,
@@ -522,27 +599,14 @@ pub fn run() {
             updates::update_check,
             updates::update_prepare,
             updates::update_open_release,
+            updates::begin_update_restart_measurement,
         ])
         .setup(move |app| {
-            // Off the main thread: the tree can hold thousands of folders,
-            // and nothing here waits on the pass.
-            std::thread::spawn(scratch::reclaim_at_startup);
-            engine_writes::spawn_watcher(&app.handle().clone());
-            updates::on_launch(app.handle());
-
             // The battery's fallback spec launches with
             // SPECTRAPDF_E2E_FORCE_OPAQUE=1 so the opaque presentation runs
             // live on a machine where Mica would compose (spec 94; the RDP/
             // transparency-off case is otherwise unreachable on a dev box).
             app_windows::build_app_window(&app.handle().clone(), app_windows::MAIN_LABEL, e2e)?;
-
-            // "Start with Windows" records an absolute path, so a copy the
-            // user moved — a portable one especially — has a Run entry
-            // pointing at nothing until this corrects it.
-            commands::refresh_startup_entry_at_launch(&app.handle().clone());
-            if commands::PlatformCapabilities::current().explorer_menu && !e2e {
-                shell_menu::repair_at_launch(&app.handle().clone());
-            }
 
             let args: Vec<String> = std::env::args().collect();
             let startup = commands::load_startup_config(app.handle());
@@ -553,41 +617,31 @@ pub fn run() {
             let tray_pending = !e2e && tray_linux::pending();
             #[cfg(not(target_os = "linux"))]
             let tray_pending = false;
-            let start_minimized = !e2e
+            #[cfg(windows)]
+            let trial_hidden = updates::system::trial_is_hidden();
+            #[cfg(not(windows))]
+            let trial_hidden: Option<bool> = None;
+            let update_trial_hidden = trial_hidden == Some(true);
+            let explicit_update_trial = trial_hidden == Some(false);
+            let start_minimized = update_trial_hidden || (!explicit_update_trial && !e2e
                 && (tray || tray_pending)
-                && (args.iter().any(|a| a == "--minimized") || startup.start_minimized);
-
-            // The main window's geometry comes back on every launch — it
-            // belongs to the window, not to the session — while the documents
-            // and the second window wait on the preference.
-            session::apply_launch(
-                &app.handle().clone(),
-                startup.restore_windows_on_launch,
-                e2e,
-                !start_minimized,
-            );
-
-            // Watched folders: resume every enabled watcher. Deliberately
-            // BEFORE the e2e early-return — the watchers are part of the
-            // product under test.
+                && (args.iter().any(|a| a == "--minimized") || startup.start_minimized));
             app.manage(watchers::WatcherState::new());
-            watchers::start_all(app.handle());
-
-            // The virtual printer's receiver — also part of the product under
-            // test (e2e hands it a staged job).
             app.manage(print_to_pdf::PrinterState::new());
-            if commands::PlatformCapabilities::current().virtual_printer {
-                print_to_pdf::start_listener(app.handle());
+
+            if explicit_update_trial {
+                defer_trial_launch(args.clone(), startup.restore_windows_on_launch, !start_minimized, e2e);
+            } else if trial_hidden.is_none() {
+                activate_launch_side_effects(app.handle(), &[args.clone()], startup.restore_windows_on_launch, !start_minimized, e2e);
             }
 
             if e2e {
                 // E2E: skip tray + force-show window; every launch must be
                 // self-contained and exit cleanly when the WDIO session ends.
                 app_windows::show_when_ready(app.handle(), app_windows::MAIN_LABEL, true);
-                route_launch_args(app.handle(), &args);
                 return Ok(());
             }
-            if tray {
+            if tray && trial_hidden.is_none() {
                 build_tray(app.handle())?;
             }
             // A minimized launch on a desktop whose tray host has not
@@ -620,8 +674,6 @@ pub fn run() {
             if !start_minimized {
                 app_windows::show_when_ready(app.handle(), app_windows::MAIN_LABEL, true);
             }
-
-            route_launch_args(app.handle(), &args);
 
             Ok(())
         })
@@ -692,6 +744,7 @@ pub fn run() {
             if let RunEvent::ExitRequested { api, .. } = &event {
                 if !e2e
                     && commands::PlatformCapabilities::current().tray_residency
+                    && !UPDATE_TRIAL_EXITING.load(Ordering::SeqCst)
                     && !QUITTING.load(Ordering::SeqCst)
                 {
                     // Keep the app running when the window is hidden to tray
@@ -712,7 +765,7 @@ pub fn run() {
                 scan_host::shutdown();
                 // Only the quit flow sets QUITTING: every window has closed
                 // and every save choice has been made before an update starts.
-                if !e2e && QUITTING.load(Ordering::SeqCst) {
+                if !e2e && !UPDATE_TRIAL_EXITING.load(Ordering::SeqCst) && QUITTING.load(Ordering::SeqCst) {
                     updates::on_exit(_app);
                 }
             }
@@ -724,17 +777,21 @@ mod tests {
     use super::{backdrop_supported, wants_backdrop};
 
     /// The setup cannot run without a window system, so the call is pinned in
-    /// the setup's source: removing it leaves every killed session's working
-    /// copies and network scratch in the temp tree for good.
+    /// the deferred launch path: ordinary launches and a committed staged trial
+    /// both reach it, while a provisional candidate does not reclaim user data.
     #[test]
     fn every_launch_reclaims_the_temp_tree_off_the_main_thread() {
         let source = include_str!("lib.rs");
-        let start = source.find(".setup(move |app| {").expect("the setup");
-        let length = source[start..]
-            .find(".on_window_event(")
-            .expect("the window events");
-        let setup = &source[start..start + length];
-        assert!(setup.contains("std::thread::spawn(scratch::reclaim_at_startup);"));
+        let start = source.find("fn activate_launch_side_effects(").expect("launch effects");
+        let end = source[start..].find("pub(crate) fn activate_update_trial_launch")
+            .expect("deferred trial activation");
+        let launch = &source[start..start + end];
+        assert!(launch.contains("std::thread::spawn(scratch::reclaim_at_startup);"));
+        assert!(launch.contains("updates::on_launch(app);"));
+        assert!(launch.contains("session::apply_launch(app, restore_windows, e2e, show_windows);"));
+        let deferred = &source[start + end..];
+        assert!(deferred[..deferred.find("fn update_trial_blocks_user_state_mutation")
+            .expect("the state gate")].contains("activate_launch_side_effects(&app"));
     }
 
     /// The engine workers die with this process, so the last window is the

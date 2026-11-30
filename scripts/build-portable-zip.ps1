@@ -45,6 +45,11 @@
 #
 # The ZIP itself is written by scripts/portable-archive.ps1 with explicit
 # forward-slash entry names: the installed archive module decides nothing.
+# -WriteInstalledUpdateConfig provides the inventory resource paths before
+# tauri-build runs. -StageInstalledInventory writes and signs their final
+# bytes after shell assets are staged and before NSIS bundles them.
+# -IncludeInstalledUpdateArtifacts checks the embedded files against the
+# final installer map and copies the uninstaller as a separate versioned file.
 
 param(
     [string]$ProjectRoot = "$PSScriptRoot\..",
@@ -53,14 +58,68 @@ param(
     [string]$Notices = "$ProjectRoot\THIRD-PARTY-LICENSES.md",
     [string]$Installer = "",
     [switch]$ExpectSigned,
+    [switch]$IncludeInstalledUpdateArtifacts,
+    [switch]$WriteInstalledUpdateConfig,
+    [switch]$StageInstalledInventory,
     [string]$Verify = "",
     [switch]$CheckMap,
     [string]$TauriConfig = "$ProjectRoot\src-tauri\tauri.conf.json",
-    [string]$Archive = ""
+    [string]$Archive = "",
+    [string]$Python = "python"
 )
 
 $ErrorActionPreference = "Stop"
 . "$PSScriptRoot\portable-archive.ps1"
+
+if ($WriteInstalledUpdateConfig -or $StageInstalledInventory) {
+    $config = Get-Content -LiteralPath $TauriConfig -Raw | ConvertFrom-Json
+    $tauriRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $TauriConfig)).Path
+    $releaseVersion = [string]$config.version
+    if ($releaseVersion -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+        throw "unsafe installed inventory version: $releaseVersion"
+    }
+    if ($config.bundle.resources -isnot [pscustomobject] -or $config.bundle.externalBin) {
+        throw 'installed inventory requires the explicit Windows resources map and no external binaries'
+    }
+    $inventoryRelative = "target/installed-update/spectrapdf-$releaseVersion-payload-files.txt"
+    $signedInventory = Join-Path $tauriRoot $inventoryRelative
+    $inventoryDirectory = Split-Path -Parent $signedInventory
+    New-Item -ItemType Directory -Path $inventoryDirectory -Force | Out-Null
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    if ($WriteInstalledUpdateConfig) {
+        $beforeBundle = $config.build.beforeBundleCommand
+        if ($beforeBundle -cne 'npm run build:shell-menu') {
+            throw 'review installed inventory staging after the Tauri beforeBundleCommand change'
+        }
+        foreach ($file in @($signedInventory, "$signedInventory.sig")) {
+            [IO.File]::WriteAllText($file, '', $utf8)
+        }
+        $overlay = @{
+            build = @{
+                beforeBundleCommand = "$beforeBundle && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable-zip.ps1 -StageInstalledInventory"
+            }
+            bundle = @{
+                resources = @{
+                    $inventoryRelative = 'payload-files.txt'
+                    "$inventoryRelative.sig" = 'payload-files.txt.sig'
+                }
+            }
+        }
+        [IO.File]::WriteAllText((Join-Path $inventoryDirectory 'tauri.conf.json'), ($overlay | ConvertTo-Json -Depth 5), $utf8)
+    } else {
+        if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'the installed payload inventory requires the release updater signing key' }
+        $names = @('spectrapdf.exe') + @(Get-InstalledInventoryResourceNames -TauriRoot $tauriRoot -Resources $config.bundle.resources)
+        $text = Get-PortablePayloadInventory -Names $names
+        [IO.File]::WriteAllText($signedInventory, $text, $utf8)
+        $signaturePath = "$signedInventory.sig"
+        if (Test-Path -LiteralPath $signaturePath) { Remove-Item -LiteralPath $signaturePath -Force }
+        & npx tauri signer sign --password= $signedInventory
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $signaturePath -PathType Leaf)) {
+            throw 'the installed payload inventory signer failed'
+        }
+    }
+    exit 0
+}
 
 # The notice map. It classifies every payload DIRECTORY: the value is the name
 # that must appear in THIRD-PARTY-LICENSES.md for that component, and an empty
@@ -272,13 +331,20 @@ if ($ExpectSigned) {
 $installerTree = Join-Path ([IO.Path]::GetTempPath()) ("portable-installer-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $installerTree | Out-Null
 try {
-    $listing = & $sevenZip l -slt -tNsis $Installer $binaryName uninstall.exe 2>&1
+    $extractNames = @($binaryName, 'uninstall.exe')
+    $inventoryNames = @('payload-files.txt', 'payload-files.txt.sig')
+    if ($IncludeInstalledUpdateArtifacts) { $extractNames += $inventoryNames }
+    $listing = & $sevenZip l -slt -tNsis $Installer @extractNames 2>&1
     if ($LASTEXITCODE -ne 0) { throw "cannot list installer payload: $($listing -join "`n")" }
-    foreach ($name in @($binaryName, 'uninstall.exe')) {
+    foreach ($name in $extractNames) {
         $hits = @($listing | Where-Object { $_ -ceq "Path = $name" })
         if ($hits.Count -ne 1) { throw "expected one $name in installer, found $($hits.Count)" }
     }
-    $extraction = & $sevenZip x -y -bd -tNsis "-o$installerTree" $Installer $binaryName uninstall.exe 2>&1
+    $uninstallerSource = Join-Path $installerTree 'uninstall.exe'
+    if ($IncludeInstalledUpdateArtifacts) {
+        $uninstallerPath = Join-Path ([IO.Path]::GetFullPath($OutputDirectory)) "spectrapdf-$version-uninstall.exe"
+    }
+    $extraction = & $sevenZip x -y -bd -tNsis "-o$installerTree" $Installer @extractNames 2>&1
     if ($LASTEXITCODE -ne 0) { throw "cannot extract installer payload: $($extraction -join "`n")" }
     $entries[0].source = Join-Path $installerTree $binaryName
     foreach ($name in @($binaryName, 'uninstall.exe')) {
@@ -287,6 +353,29 @@ try {
         if ($ExpectSigned) {
             Assert-AuthenticodeSigned -Path $path -ExpectedSubjectCommonName $env:SPECTRAPDF_SIGN_SUBJECT_CN
         }
+    }
+    if ($IncludeInstalledUpdateArtifacts) {
+        foreach ($name in $inventoryNames) {
+            $match = @($entries | Where-Object { $_.name -ceq $name })
+            if ($match.Count -ne 1) { throw "expected one $name in the installer File map" }
+            $match[0].source = Join-Path $installerTree $name
+        }
+        $inventory = Get-PortablePayloadInventory -Names @(
+            $entries | Where-Object { $inventoryNames -cnotcontains $_.name } | ForEach-Object { $_.name }
+        )
+        $inventoryPath = Join-Path $installerTree 'payload-files.txt'
+        $expectedBytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($inventory)
+        $actualBytes = [IO.File]::ReadAllBytes($inventoryPath)
+        if ([Convert]::ToBase64String($actualBytes) -cne [Convert]::ToBase64String($expectedBytes)) {
+            throw 'signed installed inventory differs from the installer File map'
+        }
+        $verifyArguments = @(
+            '-I', "$PSScriptRoot\verify_minisign.py", '--public-key-from-conf', $TauriConfig,
+            '--signature-file', "$inventoryPath.sig", '--file', $inventoryPath,
+            '--expect-file', "spectrapdf-$version-payload-files.txt"
+        )
+        & $Python @verifyArguments
+        if ($LASTEXITCODE -ne 0) { throw 'installed payload inventory signature does not verify' }
     }
 
     # The File Explorer command handler ships as two DLLs and two packages. A
@@ -334,6 +423,15 @@ if ($Verify) {
         $e.sha256 = (Get-FileHash -LiteralPath $e.source -Algorithm SHA256).Hash
         if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -cne $e.sha256) {
             throw "portable bytes differ from installer payload source: $($e.relative)"
+        }
+    }
+    if ($IncludeInstalledUpdateArtifacts) {
+        if (-not (Test-Path -LiteralPath $uninstallerPath -PathType Leaf)) {
+            throw "no installed update uninstaller at $uninstallerPath"
+        }
+        if ((Get-FileHash -LiteralPath $uninstallerPath -Algorithm SHA256).Hash -cne
+            (Get-FileHash -LiteralPath $uninstallerSource -Algorithm SHA256).Hash) {
+            throw 'installed update uninstaller differs from the installer payload'
         }
     }
     Write-Host "Verified: $($relatives.Count) payload entries match by path and SHA-256; app bytes came from the installer."
@@ -402,6 +500,10 @@ $zipPath = Join-Path $OutputDirectory $zipName
 # archive already at this path, so a refused build leaves the previous
 # verified archive in place rather than nothing.
 Write-PortableArchive -Path $zipPath -Entries $archiveEntries | Out-Null
+if ($IncludeInstalledUpdateArtifacts) {
+    Copy-Item -LiteralPath $uninstallerSource -Destination $uninstallerPath -Force
+    Write-Host "Wrote $uninstallerPath"
+}
 
 # The staging tree stays: the CI gate verifies it against the installer's own,
 # and deleting it would make that check re-extract a 12,000-file archive.

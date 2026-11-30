@@ -4,6 +4,8 @@
 # .sig, written beside the zip by `tauri signer sign`. The .sig is never an
 # asset. Every other key and value of the manifest is kept unchanged: a
 # version that reads only `windows-x86_64` reads exactly what it read before.
+# -IncludeInstalledUpdateArtifacts adds the versioned uninstaller in the
+# same transaction. Its minisign file also stays in the build directory.
 #
 # The manifest is edited as a JSON tree, never round-tripped through
 # ConvertFrom-Json, which turns `pub_date` into a DateTime and re-renders it.
@@ -19,6 +21,7 @@ param(
     [string]$ReleaseId,
     [Parameter(Mandatory = $true)][string]$Tag,
     [string]$Portable = "src-tauri/target/release/bundle/portable",
+    [switch]$IncludeInstalledUpdateArtifacts,
     [string]$Offline = ""
 )
 
@@ -40,6 +43,19 @@ $sigPath = Join-Path $Portable "$($zip.Name).sig"
 if (-not (Test-Path -LiteralPath $sigPath -PathType Leaf)) { throw "no updater signature at $sigPath" }
 $signature = (Get-Content -LiteralPath $sigPath -Raw).Trim()
 if (-not $signature) { throw "$($zip.Name).sig is empty" }
+if ($IncludeInstalledUpdateArtifacts) {
+    $uninstallerName = "spectrapdf-$version-uninstall.exe"
+    $uninstaller = Get-Item -LiteralPath (Join-Path $Portable $uninstallerName)
+    if ($uninstaller.PSIsContainer -or $uninstaller.Name -cne $uninstallerName) {
+        throw "expected installed update uninstaller named '$uninstallerName'"
+    }
+    $uninstallerSigPath = "$($uninstaller.FullName).sig"
+    if (-not (Test-Path -LiteralPath $uninstallerSigPath -PathType Leaf)) {
+        throw "no updater signature at $uninstallerSigPath"
+    }
+    $uninstallerSignature = (Get-Content -LiteralPath $uninstallerSigPath -Raw).Trim()
+    if (-not $uninstallerSignature) { throw "$uninstallerName.sig is empty" }
+}
 
 if ($Offline) {
     $assetsPath = Join-Path $Offline "assets.json"
@@ -62,6 +78,9 @@ function Get-OneAsset([string]$name) {
 
 $manifestAsset = Get-OneAsset "latest.json"
 $zipAsset = Get-OneAsset (Get-GitHubAssetName $zip.Name)
+if ($IncludeInstalledUpdateArtifacts) {
+    $uninstallerAsset = Get-OneAsset $uninstallerName
+}
 
 if (-not $Offline) {
     $manifestUrl = "https://api.github.com/repos/$Repo/releases/assets/$($manifestAsset.id)"
@@ -79,18 +98,24 @@ if ($null -eq $manifestVersion -or $manifestVersion.ToString() -cne $version) {
 }
 $platforms = $root["platforms"]
 if ($null -eq $platforms -or $platforms -isnot [System.Text.Json.Nodes.JsonObject]) { throw "latest.json carries no platforms map" }
-$entry = [System.Text.Json.Nodes.JsonObject]::new()
-$entry["signature"] = [System.Text.Json.Nodes.JsonValue]::Create($signature)
-$entry["url"] = [System.Text.Json.Nodes.JsonValue]::Create("https://api.github.com/repos/$Repo/releases/assets/$($zipAsset.id)")
-[void]$platforms.Remove($PortableKey)
-$platforms[$PortableKey] = $entry
+function Set-UpdaterEntry([string]$Key, [string]$Signature, $Asset) {
+    $entry = [System.Text.Json.Nodes.JsonObject]::new()
+    $entry["signature"] = [System.Text.Json.Nodes.JsonValue]::Create($Signature)
+    $entry["url"] = [System.Text.Json.Nodes.JsonValue]::Create("https://api.github.com/repos/$Repo/releases/assets/$($Asset.id)")
+    [void]$platforms.Remove($Key)
+    $platforms[$Key] = $entry
+    Write-Host "latest.json: $Key -> asset $($Asset.id) ($($Asset.name))"
+}
+Set-UpdaterEntry -Key $PortableKey -Signature $signature -Asset $zipAsset
+if ($IncludeInstalledUpdateArtifacts) {
+    Set-UpdaterEntry -Key "windows-x86_64-uninstall" -Signature $uninstallerSignature -Asset $uninstallerAsset
+}
 
 $options = [System.Text.Json.JsonSerializerOptions]::new()
 $options.WriteIndented = $true
 $options.Encoder = [System.Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping
 $text = $root.ToJsonString($options).Replace("`r`n", "`n") + "`n"
 [System.IO.File]::WriteAllText($manifestPath, $text, [System.Text.UTF8Encoding]::new($false))
-Write-Host "latest.json: $PortableKey -> asset $($zipAsset.id) ($($zip.Name))"
 
 if ($Offline) {
     $manifestAsset.size = (Get-Item -LiteralPath $manifestPath).Length
