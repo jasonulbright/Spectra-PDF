@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026.1130.176
+## 2026.1202.176
 
 **Automatic updates prepare in the background**
 
@@ -10,6 +10,7 @@
 
 ### Fixed
 - Recover or roll back an interrupted installed update before starting the app.
+- Replace verified legacy LibreOffice bytecode caches as part of staged updates.
 
 ## 2026.1129.175
 

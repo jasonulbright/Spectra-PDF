@@ -60,4 +60,11 @@ export const KNOWN_LOG_ROWS: readonly KnownLogRow[] = [
     reason:
       'A file-exit case closes the app while a synchronous WebDriver command is in flight. The test then reads the saved session record directly and reloads a fresh app session.',
   },
+  {
+    id: 'exit-cancel-initiating-window-closed',
+    match: /Request encountered a stale element - terminating request/i,
+    spec: '147-exit-cancel.spec.ts',
+    reason:
+      'This case invokes File ▸ Exit from the clean main window, which closes that WebView while the browser.execute response is completing. WebDriver reports the stale command twice; the surviving document window then verifies the prompt, cancellation, corrected session record, and continued session writes. The warning is confined to this deliberately destroyed initiating context.',
+  },
 ];

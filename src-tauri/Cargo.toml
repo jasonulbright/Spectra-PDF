@@ -1,6 +1,6 @@
 [package]
 name = "spectrapdf"
-version = "2026.1130.176"
+version = "2026.1202.176"
 description = "Open-source PDF workbench for Windows"
 authors = ["Jason Ulbright"]
 license = "MIT"
