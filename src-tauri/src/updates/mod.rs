@@ -356,6 +356,11 @@ struct Inner {
     offer: Option<Offer>,
     staged: Option<Staged>,
     working: bool,
+    /// Startup restoration validates a prepared installed tree off-thread.
+    /// Checks wait until it completes so they cannot enqueue a second prepare
+    /// request while the recovered stage still owns its original run id.
+    restoring: bool,
+    deferred_check: Option<bool>,
     /// The user clicked Install for the current offer.
     clicked: bool,
     last_progress: Option<Instant>,
@@ -398,6 +403,8 @@ impl UpdateState {
                 offer: None,
                 staged: None,
                 working: false,
+                restoring: false,
+                deferred_check: None,
                 clicked: false,
                 last_progress: None,
             }),
@@ -621,6 +628,9 @@ async fn check(app: AppHandle, automatic: bool) -> Result<Option<CheckResult>, U
     }
     {
         let mut inner = state.lock();
+        if defer_check(&mut inner, automatic) {
+            return Ok(None);
+        }
         if automatic && !launch_check_allowed(inner.policy, inner.prefs) {
             return Ok(None);
         }
@@ -707,6 +717,14 @@ async fn check(app: AppHandle, automatic: bool) -> Result<Option<CheckResult>, U
 /// that began during the check owns the state.
 fn check_may_settle(phase: Phase, working: bool) -> bool {
     phase == Phase::Checking && !working
+}
+
+fn defer_check(inner: &mut Inner, automatic: bool) -> bool {
+    if !inner.restoring {
+        return false;
+    }
+    inner.deferred_check = Some(inner.deferred_check.unwrap_or(true) && automatic);
+    true
 }
 
 fn verify_manifest_signature(encoded: &str, artifact: Artifact, version: Version) -> Result<(), UpdateError> {
@@ -1342,6 +1360,7 @@ fn restore_portable_in(layout: &Layout) -> Restored {
 /// reads the outcome of the last apply, and restores a staged update.
 pub fn on_launch(app: &AppHandle) {
     let app = app.clone();
+    app.state::<UpdateState>().lock().restoring = true;
     std::thread::spawn(move || {
         let state = app.state::<UpdateState>();
         state.refresh_policy();
@@ -1350,7 +1369,7 @@ pub fn on_launch(app: &AppHandle) {
             ContainerKind::Portable => restore_portable(),
             ContainerKind::Unsupported => Restored::default(),
         };
-        {
+        let deferred_check = {
             let mut inner = state.lock();
             inner.last_apply = last;
             inner.failed = failed;
@@ -1361,8 +1380,16 @@ pub fn on_launch(app: &AppHandle) {
                     inner.staged = Some(staged);
                 }
             }
-        }
+            inner.restoring = false;
+            inner.deferred_check.take()
+        };
         publish(&app);
+        if let Some(automatic) = deferred_check {
+            let checker = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = check(checker, automatic).await;
+            });
+        }
         #[cfg(windows)]
         if matches!(state.container(), ContainerKind::Installed) {
             system::retry_size_registration_on_launch();
@@ -1600,6 +1627,22 @@ mod tests {
         for phase in [Phase::Idle, Phase::Available, Phase::Downloading, Phase::Verifying, Phase::Ready, Phase::Failed] {
             assert!(!check_may_settle(phase, false), "{phase:?}");
         }
+    }
+
+    #[test]
+    fn checks_wait_for_restore_and_manual_check_takes_precedence() {
+        let state = UpdateState::new();
+        let mut inner = state.lock();
+        inner.restoring = true;
+        assert!(defer_check(&mut inner, true));
+        assert_eq!(inner.deferred_check, Some(true));
+        assert!(defer_check(&mut inner, false));
+        assert_eq!(inner.deferred_check, Some(false));
+        assert!(defer_check(&mut inner, true));
+        assert_eq!(inner.deferred_check, Some(false));
+        inner.restoring = false;
+        assert!(!defer_check(&mut inner, true));
+        assert_eq!(inner.deferred_check.take(), Some(false));
     }
 
     const ON: Prefs = Prefs {
