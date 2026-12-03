@@ -3037,8 +3037,8 @@ def test_the_sign_script_refuses_a_signing_run_with_no_coordinates(tmp_path: Pat
 #: Every path the bundler passed to the sign command in a real local bundle,
 #: one per category it produces. The app executable, installer, uninstaller,
 #: native resource payloads, and File Explorer handler artifacts are eligible.
-#: NSIS plugin DLLs remain toolchain-owned; valid vendor signatures on native
-#: resources are preserved by sign-windows.ps1.
+#: NSIS plugin DLLs and native resource payloads are eligible; valid vendor
+#: signatures on either are preserved by sign-windows.ps1.
 #: Paths are recorded exactly as the bundler emitted them -- mixed separators
 #: and unresolved `..` segments included -- because the rule reads them raw.
 _BUNDLED = r"C:\projects\spectra-studio\src-tauri"
@@ -3047,13 +3047,13 @@ SIGNED_SET_FIXTURES = {
     _BUNDLED + r"\target\release\bundle/nsis/Spectra PDF_1.2.1_x64-setup.exe": True,
     _BUNDLED + r"\target\release\bundle\nsis-updater\Spectra PDF_1.2.1_x64-setup.exe": True,
     r"C:\Users\jason\AppData\Local\Temp\nst2AE2.tmp": True,
-    # NSIS plugins, copied into the bundle output so the toolchain cache keeps
-    # its hashes.
-    _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\System.dll": False,
-    _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\NSISdl.dll": False,
-    _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\StartMenu.dll": False,
-    _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\nsDialogs.dll": False,
-    _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\additional/nsis_tauri_utils.dll": False,
+    # NSIS plugins, copied into the bundle output before signing.
+    _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\System.dll": True,
+    _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\NSISdl.dll": True,
+    _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\StartMenu.dll": True,
+    _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\nsDialogs.dll": True,
+    _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\additional/nsis_tauri_utils.dll": True,
+    _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\plugin-notes.txt": False,
     # Native resources are eligible; the signer preserves valid vendor
     # signatures and signs unsigned binaries. Non-native resource files are not.
     _BUNDLED + r"\..\resources\tesseract\tesseract.exe": True,
@@ -3085,8 +3085,8 @@ SIGNED_SET_FIXTURES = {
 }
 
 
-def test_native_resources_are_signed_when_needed_and_valid_signatures_are_preserved() -> None:
-    """Native resources are eligible while toolchain files remain excluded.
+def test_native_payloads_and_nsis_plugins_are_signed_when_needed() -> None:
+    """Native app and installer binaries are eligible; ordinary files are not.
 
     Existing valid vendor signatures are preserved by sign-windows.ps1.
     """
@@ -3144,6 +3144,7 @@ def test_native_resource_signing_is_local_noop_and_signature_audit_fails_closed(
 def test_release_workflows_audit_the_installed_native_payload_tree() -> None:
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "scripts/audit-native-signatures.ps1 -Root src-tauri/target/release/bundle/portable/tree.staging" in release
+    assert "scripts/audit-native-signatures.ps1 -Root src-tauri/target/release/nsis/x64/Plugins" in release
     assert release.index("Verify the portable tree against the installer's staging") < release.index(
         "Audit Authenticode signatures of shipped native components"
     )
@@ -3154,11 +3155,12 @@ def test_release_workflows_audit_the_installed_native_payload_tree() -> None:
     )[0]
     assert "if: steps.signing-regime.outputs.signed == 'true'" in audit_step
     assert "verifier/scripts/audit-native-signatures.ps1" in audit_step
+    assert "src-tauri/target/release/nsis/x64/Plugins" in redo
 
 
 def test_the_sign_script_refuses_a_file_outside_the_signed_set() -> None:
-    """The decision precedes every credential operation, so a plugin DLL or a
-    vendored binary costs no certificate call."""
+    """The decision precedes credential operations for excluded files."""
+
     text = (ROOT / SIGN_SCRIPT).read_text(encoding="utf-8")
     assert "Test-SignedArtifact" in text
     assert text.index("Test-SignedArtifact") < text.index("SPECTRAPDF_SIGN_ENDPOINT")

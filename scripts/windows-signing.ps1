@@ -166,9 +166,11 @@ function Assert-AuthenticodeSigned {
 # produces or stages -- NSIS plugin DLLs and every unsigned exe/dll among the
 # vendored resources included -- and only these are ours to sign: the app
 # executable, the installer, the uninstaller, and the File Explorer command
-# handler and its packages, plus unsigned native resources (.pyd, .dll, .exe).
-# Native resources with a valid vendor signature are preserved by the signing
-# script; signing an NSIS plugin changes bytes the toolchain ships.
+# handler and its packages, plus unsigned native resources and NSIS plugins
+# (.pyd, .dll, .exe).
+
+# Valid vendor signatures are preserved. Unsigned plugins receive our
+# signature before packaging.
 #
 # The decision is path-based so it holds for a file that does not exist yet.
 # Paths arrive with mixed separators and unresolved `..` segments, so they are
@@ -184,12 +186,11 @@ function Test-SignedArtifact {
     $segments = @($full.Split('\') | Where-Object { $_ })
     $parents = @($segments | Select-Object -SkipLast 1)
 
-    # NSIS plugins remain toolchain-owned. Native resource payloads are signed
-    # when needed to satisfy Smart App Control; valid vendor signatures are
-    # preserved by sign-windows.ps1.
+    # Native resource payloads and NSIS plugins are signed when needed to
+    # satisfy Smart App Control. Valid vendor signatures are preserved by
+    # sign-windows.ps1.
     foreach ($segment in $parents) {
-        if ($segment -ieq "Plugins") { return $false }
-        if ($segment -ieq "resources") {
+        if ($segment -ieq "Plugins" -or $segment -ieq "resources") {
             return [System.IO.Path]::GetExtension($full) -in @(".pyd", ".dll", ".exe")
         }
     }

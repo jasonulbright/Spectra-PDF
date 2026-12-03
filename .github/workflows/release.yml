@@ -698,6 +698,10 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/audit-native-signatures.ps1 -Root src-tauri/target/release/bundle/portable/tree.staging
         shell: pwsh
 
+      - name: Audit Authenticode signatures of NSIS installer plugins
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/audit-native-signatures.ps1 -Root src-tauri/target/release/nsis/x64/Plugins
+        shell: pwsh
+
       - name: Portable payload notice map covers every declared resource
         run: powershell -ExecutionPolicy Bypass -File scripts/build-portable-zip.ps1 -CheckMap
         shell: pwsh
