@@ -937,8 +937,8 @@ class TestThePostScriptArmThroughTheDoor:
 
 
 def test_the_door_is_registered_as_one_ipc_method():
-    main = (REPO / "src" / "engine" / "__main__.py").read_text(encoding="utf-8")
-    assert 'server.register("create_pdf", create_pdf)' in main
+    from engine.rpc_methods import HANDLER_MODULES
+    assert HANDLER_MODULES["engine.create_pdf"]["create_pdf"] == "create_pdf"
 
 
 class TestLosslessWrap:

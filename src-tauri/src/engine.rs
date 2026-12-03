@@ -2450,6 +2450,7 @@ async fn start_process<R: Runtime>(app: &AppHandle<R>, label: &str, worker: &Arc
         let mut stdout_line = Vec::new();
         let mut oversized_stdout = false;
         let mut claimed_oversize = false;
+        let mut exit_code = None;
         let mut retiring_job = None;
         while let Some(event) = rx.recv().await {
             match event {
@@ -2512,6 +2513,7 @@ async fn start_process<R: Runtime>(app: &AppHandle<R>, label: &str, worker: &Arc
                 }
                 tauri_plugin_shell::process::CommandEvent::Terminated(status) => {
                     eprintln!("[engine {tag}] exited with {:?}", status);
+                    exit_code = status.code;
                     break;
                 }
                 _ => {}
@@ -2545,7 +2547,11 @@ async fn start_process<R: Runtime>(app: &AppHandle<R>, label: &str, worker: &Arc
             // Routes are keyed by generation, so this drains exactly the
             // requests this process was sent and never answered. A restart
             // that already drained them leaves nothing here.
-            let stopped = stopped_responses(&app_handle.state::<EngineRouter>(), generation);
+            let stopped = stopped_responses_with_message(
+                &app_handle.state::<EngineRouter>(),
+                generation,
+                &engine_exit_message(exit_code),
+            );
             deliver_stopped(&app_handle, stopped);
         }
         drop(worker.finishing.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take());
@@ -2933,6 +2939,15 @@ fn stopped_responses(router: &EngineRouter, generation: u64) -> Vec<(String, ser
 
 const ENGINE_STOPPED: &str = "The document engine stopped before completing the operation.";
 
+fn engine_exit_message(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!(
+            "The document engine exited unexpectedly (exit code {code}). If Windows blocked a component, check Windows Security or the Code Integrity Operational log."
+        ),
+        None => "The document engine exited unexpectedly. If Windows blocked a component, check Windows Security or the Code Integrity Operational log.".to_string(),
+    }
+}
+
 fn deliver_stopped<R: Runtime>(app: &AppHandle<R>, stopped: Vec<(String, serde_json::Value)>) {
     for (label, payload) in stopped {
         let _ = app.emit_to(label.as_str(), "engine:response", payload);
@@ -2970,6 +2985,17 @@ where
 mod start_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn unexpected_engine_exit_includes_status_and_security_log_guidance() {
+        let with_code = engine_exit_message(Some(1));
+        assert!(with_code.contains("exit code 1"));
+        assert!(with_code.contains("Code Integrity Operational log"));
+
+        let without_code = engine_exit_message(None);
+        assert!(without_code.contains("exited unexpectedly"));
+        assert!(without_code.contains("Windows Security"));
+    }
 
     fn call(method: &str, params: serde_json::Value) -> serde_json::Value {
         serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })

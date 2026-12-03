@@ -160,9 +160,8 @@ def test_open_document_attempt_returns_wrong_password_as_status(protected):
         "status": "opened",
         "document": {"encrypted": True, "opener": "user", "encryption_kept": True},
     }
-    main = os.path.join(os.path.dirname(__file__), "..", "src", "engine", "__main__.py")
-    registration = 'server.register("open_document_attempt", open_document_attempt)'
-    assert registration in open(main, encoding="utf-8").read()
+    from engine.rpc_methods import HANDLER_MODULES
+    assert HANDLER_MODULES["engine.credentials"]["open_document_attempt"] == "open_document_attempt"
 
 
 # -- the store ----------------------------------------------------------------
@@ -772,7 +771,8 @@ def test_engine_start_removes_stale_gs_argfile_folders(monkeypatch, tmp_dir):
     assert "    remove_stale_gs_argfiles()" in sweep_body
     start = main.split("def main() -> None:", 1)[1]
     assert "target=_sweep_stale_temp" in start
-    assert start.index("sweep.start()") < start.index("server = JsonRpcServer()")
+    assert start.index('print("engine: ready"') < start.index("sweep.start()")
+    assert start.index("sweep.start()") < start.index("server.run(")
 
 
 def test_engine_start_keeps_an_old_argfile_folder_owned_by_a_live_engine(monkeypatch, tmp_dir):

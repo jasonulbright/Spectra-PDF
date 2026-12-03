@@ -3035,9 +3035,10 @@ def test_the_sign_script_refuses_a_signing_run_with_no_coordinates(tmp_path: Pat
 
 
 #: Every path the bundler passed to the sign command in a real local bundle,
-#: one per category it produces. The app executable, the installer and the
-#: uninstaller are the whole signed set; NSIS plugin DLLs and the vendored
-#: resource trees are third-party bytes this project must not re-attribute.
+#: one per category it produces. The app executable, installer, uninstaller,
+#: native resource payloads, and File Explorer handler artifacts are eligible.
+#: NSIS plugin DLLs remain toolchain-owned; valid vendor signatures on native
+#: resources are preserved by sign-windows.ps1.
 #: Paths are recorded exactly as the bundler emitted them -- mixed separators
 #: and unresolved `..` segments included -- because the rule reads them raw.
 _BUNDLED = r"C:\projects\spectra-studio\src-tauri"
@@ -3053,16 +3054,18 @@ SIGNED_SET_FIXTURES = {
     _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\StartMenu.dll": False,
     _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\nsDialogs.dll": False,
     _BUNDLED + r"\target\release\nsis\x64\Plugins\x86-unicode\additional/nsis_tauri_utils.dll": False,
-    # Vendored resources: one per tree the bundler walked.
-    _BUNDLED + r"\..\resources\tesseract\tesseract.exe": False,
-    _BUNDLED + r"\..\resources\tesseract\libtesseract-5.dll": False,
-    _BUNDLED + r"\..\resources\jbig2enc\jbig2.exe": False,
-    _BUNDLED + r"\..\resources\dictionaries\fi\libvoikko-1.dll": False,
-    _BUNDLED + r"\..\resources\libreoffice\program\intl\fbintl.dll": False,
-    _BUNDLED + r"\..\resources\libreoffice\program\python-core-3.12.13\lib\setuptools\cli.exe": False,
-    _BUNDLED + r"\..\resources\python\Lib\site-packages\pikepdf.libs\qpdf30-eca0.dll": False,
-    # A resource carrying the app executable's name is still a resource.
-    _BUNDLED + r"\..\resources\python\spectrapdf.exe": False,
+    # Native resources are eligible; the signer preserves valid vendor
+    # signatures and signs unsigned binaries. Non-native resource files are not.
+    _BUNDLED + r"\..\resources\tesseract\tesseract.exe": True,
+    _BUNDLED + r"\..\resources\tesseract\libtesseract-5.dll": True,
+    _BUNDLED + r"\..\resources\jbig2enc\jbig2.exe": True,
+    _BUNDLED + r"\..\resources\dictionaries\fi\libvoikko-1.dll": True,
+    _BUNDLED + r"\..\resources\libreoffice\program\intl\fbintl.dll": True,
+    _BUNDLED + r"\..\resources\libreoffice\program\python-core-3.12.13\lib\setuptools\cli.exe": True,
+    _BUNDLED + r"\..\resources\python\Lib\site-packages\pikepdf.libs\qpdf30-eca0.dll": True,
+    _BUNDLED + r"\..\resources\python\Lib\site-packages\pikepdf\_core.pyd": True,
+    _BUNDLED + r"\..\resources\python\spectrapdf.exe": True,
+    _BUNDLED + r"\..\resources\python\README.txt": False,
     # Shapes the rule must not widen into.
     _BUNDLED + r"\target\release\openpdfstudio.exe": False,
     _BUNDLED + r"\target\release\bundle\nsis\Spectra PDF_1.2.1_x64.exe": False,
@@ -3074,7 +3077,7 @@ SIGNED_SET_FIXTURES = {
     _BUNDLED + r"\target\aarch64-pc-windows-msvc\release\spectrapdf_shell.dll": True,
     _BUNDLED + r"\target\shell-menu-stage\SpectraPDF.ExplorerCommands_x64.msix": True,
     _BUNDLED + r"\target\shell-menu-stage\SpectraPDF.ExplorerCommands_arm64.msix": True,
-    _BUNDLED + r"\..\resources\shell\x64\spectrapdf_shell.dll": False,
+    _BUNDLED + r"\..\resources\shell\x64\spectrapdf_shell.dll": True,
     _BUNDLED + r"\..\resources\shell\SpectraPDF.ExplorerCommands_x64.msix": False,
     _BUNDLED + r"\target\release\deps\spectrapdf_shell.dll": False,
     _BUNDLED + r"\target\shell-menu-stage\SpectraPDF.ExplorerCommands_x86.msix": False,
@@ -3082,14 +3085,10 @@ SIGNED_SET_FIXTURES = {
 }
 
 
-def test_the_signed_set_is_exactly_this_projects_artifacts() -> None:
-    """The bundler's sign command runs for far more than this project signs.
+def test_native_resources_are_signed_when_needed_and_valid_signatures_are_preserved() -> None:
+    """Native resources are eligible while toolchain files remain excluded.
 
-    Every path a real bundle passed to the script is classified here: the app
-    executable, the installer, the uninstaller, and the File Explorer command
-    handler and its packages are signed and nothing else is. Signing a
-    vendored binary re-attributes someone else's code, and signing an NSIS
-    plugin changes bytes the toolchain ships.
+    Existing valid vendor signatures are preserved by sign-windows.ps1.
     """
     paths = list(SIGNED_SET_FIXTURES)
     script = (
@@ -3110,6 +3109,51 @@ def test_the_signed_set_is_exactly_this_projects_artifacts() -> None:
         if verdict in ("True", "False"):
             verdicts[path] = verdict == "True"
     assert verdicts == SIGNED_SET_FIXTURES, run.stdout
+
+
+@pytest.mark.skipif(not shutil.which("powershell"), reason="needs Windows PowerShell")
+def test_native_resource_signing_is_local_noop_and_signature_audit_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Local builds need no signing credentials; the release gate rejects unsigned payloads."""
+    root = tmp_path / "resources"
+    native = root / "python" / "Lib" / "site-packages" / "pikepdf" / "_core.pyd"
+    native.parent.mkdir(parents=True)
+    native.write_bytes(b"unsigned test payload")
+    env = dict(os.environ)
+    env.pop("GITHUB_ACTIONS", None)
+    env.pop("SPECTRAPDF_SIGN", None)
+    signer = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+         str(ROOT / "scripts" / "sign-native-resources.ps1"), "-Root", str(root)],
+        capture_output=True, text=True, env=env, cwd=ROOT,
+    )
+    assert signer.returncode == 0, signer.stderr
+    assert "skipped outside the release signing job" in signer.stdout
+    assert native.read_bytes() == b"unsigned test payload"
+
+    audit = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+         str(ROOT / "scripts" / "audit-native-signatures.ps1"), "-Root", str(root)],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert audit.returncode != 0
+    assert "_core.pyd" in audit.stderr
+
+
+def test_release_workflows_audit_the_installed_native_payload_tree() -> None:
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "scripts/audit-native-signatures.ps1 -Root src-tauri/target/release/bundle/portable/tree.staging" in release
+    assert release.index("Verify the portable tree against the installer's staging") < release.index(
+        "Audit Authenticode signatures of shipped native components"
+    )
+
+    redo = (ROOT / ".github" / "workflows" / "release-redo.yml").read_text(encoding="utf-8")
+    audit_step = redo.split("- name: Audit Authenticode signatures of shipped native components", 1)[1].split(
+        "- name:", 1
+    )[0]
+    assert "if: steps.signing-regime.outputs.signed == 'true'" in audit_step
+    assert "verifier/scripts/audit-native-signatures.ps1" in audit_step
 
 
 def test_the_sign_script_refuses_a_file_outside_the_signed_set() -> None:

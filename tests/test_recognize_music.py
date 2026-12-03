@@ -242,14 +242,10 @@ def _score_of(path: Path) -> str:
 
 
 def test_the_engine_registers_exactly_the_five_doors():
-    main = ast.parse((ROOT / "src" / "engine" / "__main__.py").read_text(encoding="utf-8"))
+    from engine.rpc_methods import HANDLER_MODULES
     registered = {
-        node.args[0].value
-        for node in ast.walk(main)
-        if isinstance(node, ast.Call)
-        and getattr(node.func, "attr", "") == "register"
-        and isinstance(node.args[0], ast.Constant)
-        and str(node.args[0].value).startswith("recognize_music")
+        method for methods in HANDLER_MODULES.values() for method in methods
+        if method.startswith("recognize_music")
     }
     assert registered == set(DOORS)
     assert sorted(op for op, spec in _STEPS.items() if spec.fn is recognize_music_prepare) == ["omr"]

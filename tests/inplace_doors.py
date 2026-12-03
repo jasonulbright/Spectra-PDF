@@ -156,21 +156,12 @@ def _reaching(graph: dict, swappers: set) -> set:
 def registered_doors() -> dict:
     """``door name -> "engine.module.function"``, read from the server's own
     registrations."""
-    tree = ast.parse((PACKAGE / "__main__.py").read_text(encoding="utf-8"))
-    names, _ = _imports(tree)
-    doors = {}
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "register"
-            and len(node.args) == 2
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[1], ast.Name)
-        ):
-            target = names.get(node.args[1].id)
-            if target is not None:
-                doors[node.args[0].value] = "%s.%s" % target
+    from engine.rpc_methods import HANDLER_MODULES
+
+    doors = {"ping": "engine.__main__.ping"}
+    for module, methods in HANDLER_MODULES.items():
+        for method, function in methods.items():
+            doors[method] = f"{module}.{function}"
     return doors
 
 
