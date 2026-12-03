@@ -81,9 +81,10 @@ from .mrc_codecs import (
 )
 from .page_images import _walk_placements, replace_placement_with_layers
 from .redact import IDENTITY, _lookup_xobject, _resolve_resources
+from .visible_content import has_other_visible_content as _has_other_visible_content
 from .validate import validate_pdf
 from engine.pdf_save import save_pdf
-from .pdf_tree import key_text, token_text
+from .pdf_tree import token_text
 
 # --------------------------------------------------------------------------
 # Presets
@@ -223,63 +224,6 @@ def _page_box(page) -> tuple[float, float, float, float]:
     except (TypeError, ValueError):
         x0, y0, x1, y1 = 0.0, 0.0, 612.0, 792.0
     return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
-
-
-def _has_other_visible_content(pdf, instructions, resources, fallback, depth=0,
-                               parent=None, inline_images=True) -> bool:
-    """True when the page draws anything besides the one image.
-
-    Invisible text (`Tr 3` — an OCR layer) does not count, and annotations are
-    not page content at all. Everything else — a signature stamp's vector art,
-    a header the scanner's software drew, a second image — means the page is
-    not a plain scan and MRC has no business rewriting it. A form runs in the
-    state of the Do that draws it (ISO 32000-2 §8.10.1), so text a form draws
-    under the invoker's `3 Tr` is invisible too. With `inline_images` false an
-    inline image is left to the caller's placement count, like an image Do.
-    """
-    from .text_metrics import _child_state
-
-    state = _child_state(IDENTITY, parent)
-    for instruction in list(instructions):
-        op = token_text(instruction.operator)
-        operands = list(instruction.operands)
-        if state.feed(op, operands):
-            continue
-        if op in ("Tj", "TJ", "'", '"'):
-            if state.render_mode != 3:
-                return True
-            continue
-        if op in ("S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "sh"):
-            return True
-        if op == "INLINE IMAGE":
-            if inline_images:
-                return True
-            continue
-        if op == "Do":
-            name = key_text(operands[0]) if operands else None
-            xobj = _lookup_xobject(name, resources, fallback)
-            if xobj is None:
-                continue
-            subtype = token_text(xobj.get("/Subtype", ""))
-            if subtype == "/Image":
-                continue  # counted as a placement by the caller
-            if subtype == "/Form":
-                if depth >= 4:
-                    return True
-                form_res = xobj.get("/Resources")
-                if _has_other_visible_content(
-                    pdf,
-                    pikepdf.parse_content_stream(xobj),
-                    form_res if form_res is not None else resources,
-                    resources,
-                    depth + 1,
-                    parent=state,
-                    inline_images=inline_images,
-                ):
-                    return True
-                continue
-            return True
-    return False
 
 
 def _image_refusal(xobj, *, allow_bilevel: bool = False) -> str | None:
