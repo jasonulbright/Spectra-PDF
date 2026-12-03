@@ -79,6 +79,7 @@ CLASSES = frozenset({
 #: Every registered engine method, in `METHOD_CLASSES` order.
 COST = {
     "ping": "K",
+    "verify_pdf_engine": "K",
     "merge": "LF+WF",
     "split": "WF",
     "split_plan": "WF",

@@ -11,11 +11,9 @@ if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
     throw "audit-native-signatures: tree not found: $Root"
 }
 
-$files = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force |
-    Where-Object { $_.Extension -in @(".pyd", ".dll", ".exe") } |
-    Sort-Object FullName)
+$files = @(Get-PortableExecutableFiles -Root $Root | Sort-Object FullName)
 if ($files.Count -eq 0) {
-    throw "audit-native-signatures: no .pyd, .dll, or .exe files found under $Root"
+    throw "audit-native-signatures: no PE native payloads found under $Root"
 }
 
 $bad = [System.Collections.Generic.List[string]]::new()

@@ -1187,6 +1187,11 @@ def _redo_signs(tag: str) -> bool:
     return blob.returncode == 0 and "signCommand" in blob.stdout
 
 
+def _redo_signs_native(tag: str) -> bool:
+    """Whether the tag contains the release's native signing helper."""
+    return _tag_has(tag, "scripts/sign-native-resources.ps1")
+
+
 def _redo_script_references() -> list[tuple[str, str, str]]:
     """(step name, condition, script path) for every script a redo step runs."""
     refs = []
@@ -1263,9 +1268,13 @@ def test_the_redo_selects_a_regime_every_released_tag_can_run(index: int) -> Non
     )
     checked = 0
     for step, cond, ref in _redo_script_references():
+        if step == "Select the native payload signing regime from the tag's tree":
+            continue
         if "outputs.regime ==" in cond and f"'{regime}'" not in cond:
             continue
         if "signing-regime.outputs.signed" in cond and not _redo_signs(tag):
+            continue
+        if "native-signing-regime.outputs.native" in cond and not _redo_signs_native(tag):
             continue
         if "installed-update-regime.outputs.enabled" in cond and not installed_update:
             continue
@@ -3064,6 +3073,7 @@ SIGNED_SET_FIXTURES = {
     _BUNDLED + r"\..\resources\libreoffice\program\python-core-3.12.13\lib\setuptools\cli.exe": True,
     _BUNDLED + r"\..\resources\python\Lib\site-packages\pikepdf.libs\qpdf30-eca0.dll": True,
     _BUNDLED + r"\..\resources\python\Lib\site-packages\pikepdf\_core.pyd": True,
+    _BUNDLED + r"\..\resources\libreoffice\program\soffice.bin": False,
     _BUNDLED + r"\..\resources\python\spectrapdf.exe": True,
     _BUNDLED + r"\..\resources\python\README.txt": False,
     # Shapes the rule must not widen into.
@@ -3112,6 +3122,37 @@ def test_native_payloads_and_nsis_plugins_are_signed_when_needed() -> None:
 
 
 @pytest.mark.skipif(not shutil.which("powershell"), reason="needs Windows PowerShell")
+def test_nonstandard_pe_extensions_are_in_the_native_signing_set(tmp_path: Path) -> None:
+    """PE images remain in scope even when a vendor uses an unknown suffix."""
+    import struct
+
+    root = tmp_path / "resources" / "libreoffice" / "program"
+    root.mkdir(parents=True)
+    targets = [root / "soffice.bin", root / "vendor-image.data"]
+    payload = bytearray(128)
+    payload[:2] = b"MZ"
+    struct.pack_into("<I", payload, 0x3C, 64)
+    payload[64:68] = b"PE\0\0"
+    for target in targets:
+        target.write_bytes(payload)
+    command = (
+        f". '{ROOT / SIGNING_HELPERS}'; "
+        f"$found = @(Get-PortableExecutableFiles -Root '{tmp_path / 'resources'}'); "
+        f"if ($found.Count -ne 2) {{ exit 2 }}; "
+        + "; ".join(
+            f"if (-not (Test-PortableExecutable -Path '{target}')) {{ exit 3 }}; "
+            f"if (-not (Test-SignedArtifact -Path '{target}')) {{ exit 4 }}"
+            for target in targets
+        )
+    )
+    run = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert run.returncode == 0, run.stderr
+
+
+@pytest.mark.skipif(not shutil.which("powershell"), reason="needs Windows PowerShell")
 def test_native_resource_signing_is_local_noop_and_signature_audit_fails_closed(
     tmp_path: Path,
 ) -> None:
@@ -3144,7 +3185,8 @@ def test_native_resource_signing_is_local_noop_and_signature_audit_fails_closed(
 def test_release_workflows_audit_the_installed_native_payload_tree() -> None:
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "scripts/audit-native-signatures.ps1 -Root src-tauri/target/release/bundle/portable/tree.staging" in release
-    assert "scripts/audit-native-signatures.ps1 -Root src-tauri/target/release/nsis/x64/Plugins" in release
+    assert "scripts/audit-installer-native-signatures.ps1" in release
+    assert "-PluginsOnly" in release
     assert release.index("Verify the portable tree against the installer's staging") < release.index(
         "Audit Authenticode signatures of shipped native components"
     )
@@ -3153,9 +3195,12 @@ def test_release_workflows_audit_the_installed_native_payload_tree() -> None:
     audit_step = redo.split("- name: Audit Authenticode signatures of shipped native components", 1)[1].split(
         "- name:", 1
     )[0]
-    assert "if: steps.signing-regime.outputs.signed == 'true'" in audit_step
+    assert "if: steps.native-signing-regime.outputs.native == 'true'" in audit_step
     assert "verifier/scripts/audit-native-signatures.ps1" in audit_step
-    assert "src-tauri/target/release/nsis/x64/Plugins" in redo
+    plugin_audit = redo.split("- name: Audit Authenticode signatures of NSIS installer plugins", 1)[1].split("- name:", 1)[0]
+    assert "if: steps.native-signing-regime.outputs.native == 'true'" in plugin_audit
+    assert "verifier/scripts/audit-installer-native-signatures.ps1" in plugin_audit
+    assert "-PluginsOnly" in plugin_audit
 
 
 def test_the_sign_script_refuses_a_file_outside_the_signed_set() -> None:
@@ -4024,25 +4069,42 @@ def test_release_vendors_and_smokes_the_bundled_ghostscript() -> None:
     vendor = names.index("Vendor Ghostscript (unmodified upstream, SHA-256 pinned)")
     assert "scripts/bundle-ghostscript.ps1" in steps[vendor][1]
     assert vendor < names.index("Build, sign, and upload to a draft release")
+    assert names.index("Cache a signing-service token") == names.index(
+        "Build, sign, and upload to a draft release"
+    ) - 1
+    package_scripts = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["scripts"]
+    assert "node scripts/sign-native-resources.mjs" in package_scripts["build:renderer"]
+    signer_wrapper = (ROOT / "scripts" / "sign-native-resources.mjs").read_text(encoding="utf-8")
+    assert "process.env.SPECTRAPDF_SIGN !== '1'" in signer_wrapper
+    assert "sign-native-resources.ps1" in signer_wrapper
     smoke = names.index("Built CLI runs the bundled Ghostscript")
     assert names.index("Built CLI starts the vendored engine") < smoke
     assert smoke < names.index("Verify the draft's assets and updater manifest")
     assert smoke < names.index(RELEASE_DRAFT_HOLD_STEP)
     command = steps[smoke][1]
     assert "src-tauri/target/release/ghostscript/gswin64c.exe" in command
-    assert "scripts/bundle-ghostscript.ps1" in command
-    gate = command.index("scripts/bundle-ghostscript.ps1 -GateOnly -DestDir $tree")
-    assert "@('resources/ghostscript', 'src-tauri/target/release/ghostscript')" in command
-    assert gate < command.index("@('gs-status')")
+    assert "scripts/verify-bundled-resource-copies.ps1" in command
+    assert "-SourceRoot resources/ghostscript -BundledRoot src-tauri/target/release/ghostscript" in command
+    assert command.index("verify-bundled-resource-copies.ps1") < command.index("@('gs-status')")
     assert "'compress', $fixture" in command
     assert "Remove-Item Env:SPECTRAPDF_GS_PATH" in command
     assert "@('gs-status')" in command
     assert "$answer.source -ne 'bundled'" in command
     assert command.index("@('gs-status')") < command.index("'compress', $fixture")
     assert "$process.ExitCode -ne 0" in command
+    native_signing = (ROOT / "scripts" / "sign-native-resources.ps1").read_text(encoding="utf-8")
+    assert "bundle-ghostscript.ps1" in native_signing
+    assert "bundle-ghostxps.ps1" in native_signing
+    assert native_signing.index("-GateOnly -DestDir $bundleRoot") < native_signing.index("$nativeFiles =")
     redo = dict(_job_steps("release-redo.yml", "release"))
+    redo_names = [name for name, _ in _job_steps("release-redo.yml", "release")]
+    assert redo_names.index("Cache a signing-service token") == redo_names.index(
+        "Build, sign, and upload to a draft release"
+    ) - 1
     guarded = redo["Vendor Ghostscript (unmodified upstream, SHA-256 pinned)"]
     assert "if: hashFiles('scripts/bundle-ghostscript.ps1') != ''" in guarded
+    assert "steps.native-signing-regime.outputs.native" in redo["Verify signed vendor resource copies"]
+    assert "HEAD:scripts/sign-native-resources.ps1" in redo["Select the native payload signing regime from the tag's tree"]
     parity = (ROOT / "scripts/ci-parity-gates.sh").read_text(encoding="utf-8")
     assert (
         "gate gs-notice powershell -ExecutionPolicy Bypass -File "
@@ -4058,13 +4120,48 @@ def test_release_vendors_and_gates_the_bundled_ghostxps() -> None:
     assert STEP_TOKEN_ENV.search(steps[vendor][1])
     assert vendor < names.index("Build, sign, and upload to a draft release")
     runtime_gate = dict(steps)["Built CLI runs the bundled Ghostscript"]
-    assert "scripts/bundle-ghostxps.ps1 -GateOnly -DestDir $tree" in runtime_gate
-    assert "@('resources/ghostxps', 'src-tauri/target/release/ghostxps')" in runtime_gate
+    assert "scripts/verify-bundled-resource-copies.ps1" in runtime_gate
+    assert "-SourceRoot resources/ghostxps -BundledRoot src-tauri/target/release/ghostxps" in runtime_gate
     parity = (ROOT / "scripts/ci-parity-gates.sh").read_text(encoding="utf-8")
     assert (
         "gate gxps-notice powershell -ExecutionPolicy Bypass -File "
         "scripts/bundle-ghostxps.ps1 -GateOnly"
     ) in parity
+
+
+def test_legacy_signed_tag_does_not_select_native_signature_audits() -> None:
+    tag = "v2026.1129.175"
+    if _git("tag", "--list", tag).strip() != tag:
+        pytest.skip("release tag is not present in this checkout")
+    assert _redo_signs(tag)
+    assert not _redo_signs_native(tag)
+
+
+@pytest.mark.skipif(not shutil.which("powershell"), reason="needs Windows PowerShell")
+def test_signed_vendor_resource_copy_verifier_checks_names_and_hashes(tmp_path: Path) -> None:
+    source = tmp_path / "signed-source"
+    bundled = tmp_path / "bundled-copy"
+    source.mkdir()
+    bundled.mkdir()
+    (source / "tool.exe").write_bytes(b"signed bytes")
+    (bundled / "tool.exe").write_bytes(b"signed bytes")
+    script = ROOT / "scripts" / "verify-bundled-resource-copies.ps1"
+
+    run = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+         "-SourceRoot", str(source), "-BundledRoot", str(bundled)],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert run.returncode == 0, run.stderr
+
+    (bundled / "tool.exe").write_bytes(b"changed bytes")
+    mismatch = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+         "-SourceRoot", str(source), "-BundledRoot", str(bundled)],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert mismatch.returncode != 0
+    assert "tool.exe" in mismatch.stderr
 
 
 def test_local_toolchain_parity_precedes_candidate_metadata_checks() -> None:

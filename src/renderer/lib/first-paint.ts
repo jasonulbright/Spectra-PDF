@@ -7,12 +7,14 @@ export async function confirmTrialAfterUsablePing(
   getRunId: () => Promise<string | null> = () => app.updateTrialRunId(),
   ping: () => Promise<unknown> = () => dispatchEngineRequest('ping', {}),
   confirm: () => Promise<boolean> = () => app.confirmUpdateTrial(),
+  verifyPdfEngine: () => Promise<unknown> = () => dispatchEngineRequest('verify_pdf_engine', {}),
 ): Promise<void> {
   const runId = await getRunId();
   if (!runId) return;
   // A painted shell alone is not a usable app. The interactive engine must
   // answer before SYSTEM is allowed to discard the old installed payload.
   await ping();
+  await verifyPdfEngine();
   const committed = await confirm();
   if (!committed) throw new Error(`Update trial ${runId} was not committed`);
   commitUpdateTrialStartup();

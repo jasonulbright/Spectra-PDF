@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { registeredEngineMethods } from './helpers/engine-rpc-registry';
 import { isTrackableMethod } from '../src/renderer/hooks/useOperationQueue';
 import * as locks from '../src/renderer/lib/engine-lock';
 import { ENGINE_LOCK_TABLE, lockKeysFor, withFileLock, __lockedCount, type LockClaim } from '../src/renderer/lib/engine-lock';
@@ -112,11 +113,7 @@ describe('lockKeysFor', () => {
 });
 
 describe('the lock table covers the engine and the renderer', () => {
-  const registered = Array.from(
-    readFileSync(new URL('../src/engine/__main__.py', import.meta.url), 'utf8')
-      .matchAll(/server\.register\("([a-z_0-9]+)"/g),
-    m => m[1],
-  );
+  const registered = registeredEngineMethods;
 
   it('has exactly one row per registered engine method', () => {
     expect(registered.length).toBeGreaterThan(200);
@@ -138,6 +135,7 @@ describe('the lock table covers the engine and the renderer', () => {
     const caller = /\b(?:call|callLocked|callRaw|rawCall|engineCall|engineCallRaw|callStaged|dispatchEngineRequest)\(\s*'([a-z][a-z_0-9]*)'/g;
     for (const file of files) for (const m of readFileSync(file, 'utf8').matchAll(caller)) sent.add(m[1]);
     expect(sent.size).toBeGreaterThan(100);
+    expect(ENGINE_LOCK_TABLE.verify_pdf_engine).toEqual({});
     expect([...sent].filter(method => !Object.prototype.hasOwnProperty.call(ENGINE_LOCK_TABLE, method))).toEqual([]);
     expect(sent.has('print_preview')).toBe(true);
     expect(sent.has('recognize')).toBe(true);

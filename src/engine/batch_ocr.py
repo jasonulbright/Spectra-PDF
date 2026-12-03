@@ -40,7 +40,6 @@ from engine.compress import compress
 # this module is a consumer like any other.
 from engine import heif_check
 from engine.create_pdf import IMAGE_SUFFIXES, image_to_pdf
-from engine.enhance_scan import enhance_scan
 from engine.inplace import (
     finish_staged,
     is_spectra_temp_name,
@@ -54,6 +53,11 @@ from engine.ocr_layer import apply_ocr_layer
 from engine.recognize import recognize
 from engine.repair import repair
 from engine.widget_faces import regenerate_appearances_file
+
+# Lazy to keep ordinary batch and preflight launches from importing the
+# NumPy-backed scan enhancer. Kept as a module attribute so callers/tests can
+# replace the optional enhancement operation without importing its stack.
+enhance_scan = None
 
 # Mirrors search/extract.ts MIN_TEXT_CHARS -- the GUI and the CLI must not
 # disagree about whether a page is a scan.
@@ -139,7 +143,14 @@ def _enhance_step(
     bytes it already had.
     """
     try:
-        report = enhance_scan(
+        # This module is shared by folder runs that do not request scan
+        # enhancement. Import the NumPy-backed enhancer only on that opt-in
+        # path so preflight and ordinary batch runs do not pay its import cost.
+        enhancer = enhance_scan
+        if enhancer is None:
+            from engine.enhance_scan import enhance_scan as enhancer
+
+        report = enhancer(
             str(source),
             str(source),
             orientation=orientation,

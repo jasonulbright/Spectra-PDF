@@ -1,6 +1,9 @@
 """Lazy RPC dispatch keeps engine startup independent of feature imports."""
 
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from types import ModuleType
 
@@ -10,7 +13,7 @@ from engine import rpc_methods
 def test_rpc_method_table_is_unique_and_excludes_the_fast_ping():
     assert len(rpc_methods.RPC_METHODS) == len(set(rpc_methods.RPC_METHODS))
     assert "ping" not in rpc_methods.RPC_METHODS
-    assert len(rpc_methods.RPC_METHODS) == 226
+    assert len(rpc_methods.RPC_METHODS) == 227
 
 
 def test_rpc_method_table_matches_the_rust_engine_routes():
@@ -59,7 +62,42 @@ def test_background_preload_visits_each_module_once(monkeypatch):
 
     rpc_methods.preload_handlers()
 
-    assert imported == list(rpc_methods.HANDLER_MODULES)
+    assert imported == [
+        module for module in rpc_methods.HANDLER_MODULES
+        if module not in rpc_methods._DEFERRED_PRELOAD_MODULES
+    ]
+
+
+def test_numpy_heavy_scan_handler_stays_out_of_background_preload():
+    assert {
+        "engine.enhance_scan",
+        "engine.batch_ocr",
+        "engine.guided_actions",
+    } <= rpc_methods._DEFERRED_PRELOAD_MODULES
+    assert "enhance_scan" in rpc_methods.HANDLER_MODULES["engine.enhance_scan"]
+    assert "batch_ocr" in rpc_methods.HANDLER_MODULES["engine.batch_ocr"]
+    assert "run_action" in rpc_methods.HANDLER_MODULES["engine.guided_actions"]
+
+
+def test_preflight_sweep_import_does_not_load_numpy():
+    source = Path(__file__).parents[1] / "src"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(source), env.get("PYTHONPATH", "")]
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import engine.preflight_sweep; assert 'numpy' not in sys.modules",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_only_persistent_window_role_preloads_handlers():

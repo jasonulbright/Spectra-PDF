@@ -16,12 +16,28 @@ if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
     throw "sign-native-resources: resource root not found: $Root"
 }
 
+# The vendor bundle gates compare the original upstream bytes. Run them before
+# Authenticode adds a certificate table, then prove the packaged copies match
+# these signed resource files after Tauri bundles them.
+foreach ($bundle in @(
+    @{ Name = "ghostscript"; Script = "bundle-ghostscript.ps1" },
+    @{ Name = "ghostxps"; Script = "bundle-ghostxps.ps1" }
+)) {
+    $bundleRoot = Join-Path $Root $bundle.Name
+    if (Test-Path -LiteralPath $bundleRoot -PathType Container) {
+        $gate = Join-Path $PSScriptRoot $bundle.Script
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $gate -GateOnly -DestDir $bundleRoot
+        if ($LASTEXITCODE -ne 0) {
+            throw "sign-native-resources: pinned $($bundle.Name) check failed before signing (exit $LASTEXITCODE)"
+        }
+    }
+}
+
 $signer = Join-Path $PSScriptRoot "sign-windows.ps1"
-$nativeFiles = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force |
-    Where-Object { $_.Extension -in @(".pyd", ".dll", ".exe") } |
-    Sort-Object FullName)
+. (Join-Path $PSScriptRoot "windows-signing.ps1")
+$nativeFiles = @(Get-PortableExecutableFiles -Root $Root | Sort-Object FullName)
 if ($nativeFiles.Count -eq 0) {
-    throw "sign-native-resources: no .pyd, .dll, or .exe files found under $Root"
+    throw "sign-native-resources: no PE native payloads found under $Root"
 }
 
 Write-Host "sign-native-resources: checking $($nativeFiles.Count) native payloads"

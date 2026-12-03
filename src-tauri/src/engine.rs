@@ -57,6 +57,7 @@ pub enum ProcessClass {
 /// registered method has no row here or a row names no registered method.
 pub(crate) const METHOD_CLASSES: &[(&str, ProcessClass)] = &[
     ("ping", ProcessClass::Window),
+    ("verify_pdf_engine", ProcessClass::Window),
     ("merge", ProcessClass::Job),
     ("split", ProcessClass::Work),
     ("split_plan", ProcessClass::Work),
@@ -2940,11 +2941,18 @@ fn stopped_responses(router: &EngineRouter, generation: u64) -> Vec<(String, ser
 const ENGINE_STOPPED: &str = "The document engine stopped before completing the operation.";
 
 fn engine_exit_message(code: Option<i32>) -> String {
+    engine_exit_message_for(code, cfg!(windows))
+}
+
+fn engine_exit_message_for(code: Option<i32>, windows: bool) -> String {
+    let advice = if windows {
+        " If Windows blocked a component, check Windows Security or the Code Integrity Operational log."
+    } else {
+        ""
+    };
     match code {
-        Some(code) => format!(
-            "The document engine exited unexpectedly (exit code {code}). If Windows blocked a component, check Windows Security or the Code Integrity Operational log."
-        ),
-        None => "The document engine exited unexpectedly. If Windows blocked a component, check Windows Security or the Code Integrity Operational log.".to_string(),
+        Some(code) => format!("The document engine exited unexpectedly (exit code {code}).{advice}"),
+        None => format!("The document engine exited unexpectedly.{advice}"),
     }
 }
 
@@ -2988,13 +2996,21 @@ mod start_tests {
 
     #[test]
     fn unexpected_engine_exit_includes_status_and_security_log_guidance() {
-        let with_code = engine_exit_message(Some(1));
+        let with_code = engine_exit_message_for(Some(1), true);
         assert!(with_code.contains("exit code 1"));
         assert!(with_code.contains("Code Integrity Operational log"));
 
-        let without_code = engine_exit_message(None);
+        let without_code = engine_exit_message_for(None, true);
         assert!(without_code.contains("exited unexpectedly"));
         assert!(without_code.contains("Windows Security"));
+    }
+
+    #[test]
+    fn non_windows_engine_exit_does_not_name_windows_logs() {
+        let message = engine_exit_message_for(Some(1), false);
+        assert!(message.contains("exit code 1"));
+        assert!(!message.contains("Windows Security"));
+        assert!(!message.contains("Code Integrity"));
     }
 
     fn call(method: &str, params: serde_json::Value) -> serde_json::Value {
@@ -3694,7 +3710,7 @@ mod concurrency_tests {
             assert!(seen.insert(*method), "{method} is classified twice");
         }
         let count = |class: ProcessClass| METHOD_CLASSES.iter().filter(|(_, c)| *c == class).count();
-        assert_eq!(count(ProcessClass::Window), 67);
+        assert_eq!(count(ProcessClass::Window), 68);
         assert_eq!(count(ProcessClass::Work), 115);
         assert_eq!(count(ProcessClass::Job), 36);
         assert_eq!(count(ProcessClass::Run), 5);

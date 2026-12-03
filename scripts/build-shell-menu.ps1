@@ -12,8 +12,8 @@
 # emulation, but its Explorer is native ARM64 and loads only an ARM64 handler.
 #
 # SIGNING. Each DLL is signed at its cargo output path and each package at its
-# stage path, before the copy. Native binaries staged under `resources` are
-# signed by sign-native-resources.ps1 at the end of this script. In the release
+# stage path, before the copy. Other native resources are signed by the release
+# workflow before Cargo copies the resource tree into target/. In the release
 # pipeline the package's Publisher must equal the subject of the certificate
 # that signs it, all RDNs in order, or Windows refuses the package; the subject
 # is committed in scripts/shell-menu-publisher.txt and compared with the
@@ -256,10 +256,3 @@ foreach ($logo in $logos) {
     Copy-Item -LiteralPath (Join-Path $tauriDir "icons\$logo") -Destination $resourceDir
 }
 Write-Host "build-shell-menu: staged both handlers and packages in resources/shell (publisher '$Publisher', version $version)"
-
-# Smart App Control evaluates native binaries when Python or a helper loads
-# them. Sign unsigned native resource payloads while the release signing
-# credential is available; valid vendor signatures are left intact.
-$nativeSigner = Join-Path $PSScriptRoot "sign-native-resources.ps1"
-& $nativeSigner
-if ($LASTEXITCODE -ne 0) { throw "sign-native-resources.ps1 failed with exit $LASTEXITCODE" }

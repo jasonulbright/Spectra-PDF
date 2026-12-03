@@ -211,6 +211,7 @@ export const DOCUMENTLESS_METHODS = [
   'preview_stamp_appearance',
   'text_box_appearance',
   'print_preview_cleanup',
+  'verify_pdf_engine',
 ] as const;
 
 /** Methods that are internal lookups, not user-facing operations. */
@@ -223,6 +224,9 @@ export const DOCUMENTLESS_METHODS = [
 // e2e): every read of the PDF version — the Optimize pane's, and now the
 // Properties dialog's — was queuing as an operation and gating a commit.
 const INTERNAL_METHODS = new Set([
+  // The startup capability check runs before the renderer's first-paint
+  // confirmation. It has no document and is not a user-visible operation.
+  'verify_pdf_engine',
   // The short steps around a music recognition; the run is the queue line.
   'recognize_music_prepare',
   'recognize_music_publish',

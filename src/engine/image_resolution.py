@@ -25,13 +25,16 @@ from pathlib import Path
 import pikepdf
 from engine.credentials import open_pdf
 
-from engine.mrc import _classify_page
 from engine.page_images import _walk_placements
 from engine.redact import IDENTITY, _resolve_resources
 
 #: Below this a placed edge is not a scale but a collapse — the division
 #: would report a resolution no viewer renders.
 _MIN_PLACED_POINTS = 1e-6
+# Keep this in sync with engine.mrc.MIN_COVERAGE. This cheap gate prevents a
+# report about an ordinary placed image from importing the full MRC runtime;
+# the MRC classifier remains the authority for every plausible scan.
+_MRC_MIN_COVERAGE = 0.90
 
 
 def _placed_size(matrix) -> tuple[float, float]:
@@ -136,9 +139,31 @@ def summarize_image_resolution(file: str) -> dict:
             # parse it costs is paid only where a candidate is possible. The
             # verdict still comes from the classifier.
             if len(xobject_images) == 1:
-                candidate, _reason = _classify_page(pdf, page, number)
-                if candidate is not None:
-                    scan_pages += 1
+                # MRC's classifier imports its raster/codecs stack. A small
+                # image beside text cannot meet its full-page coverage gate,
+                # so avoid loading that stack for ordinary illustrations.
+                crop = page.obj.get("/CropBox", page.obj.get("/MediaBox"))
+                try:
+                    x0, y0, x1, y1 = (float(v) for v in crop)
+                    x0, x1 = min(x0, x1), max(x0, x1)
+                    y0, y1 = min(y0, y1), max(y0, y1)
+                except (TypeError, ValueError, KeyError):
+                    # Match mrc._page_box: malformed or missing boxes are
+                    # classified against US Letter, so this cheap prefilter
+                    # must not silently disagree and skip its authority.
+                    x0, y0, x1, y1 = 0.0, 0.0, 612.0, 792.0
+                page_area = max((x1 - x0) * (y1 - y0), 1e-6)
+                try:
+                    rx0, ry0, rx1, ry1 = xobject_images[0]["rect"]
+                    coverage = abs((rx1 - rx0) * (ry1 - ry0)) / page_area
+                except (TypeError, ValueError, KeyError):
+                    coverage = 1.0  # defer malformed geometry to the classifier
+                if coverage >= _MRC_MIN_COVERAGE:
+                    from engine.mrc import _classify_page
+
+                    candidate, _reason = _classify_page(pdf, page, number)
+                    if candidate is not None:
+                        scan_pages += 1
 
     values = [p["dpi"] for p in placements]
     return {

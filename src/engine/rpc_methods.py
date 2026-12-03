@@ -117,6 +117,9 @@ HANDLER_MODULES = {
     'engine.preflight_sweep': {
         'run_preflight_sweep': 'run_preflight_sweep',
     },
+    'engine.startup': {
+        'verify_pdf_engine': 'verify_pdf_engine',
+    },
     'engine.separations': {
         'list_inks': 'list_inks',
         'render_separations': 'render_separations',
@@ -432,6 +435,14 @@ HANDLER_MODULES = {
 }
 RPC_METHODS = tuple(method for handlers in HANDLER_MODULES.values() for method in handlers)
 
+# These optional scan-related modules stay out of the window startup preloader.
+# Batch OCR loads the NumPy-backed enhancer only when enhancement is requested.
+_DEFERRED_PRELOAD_MODULES = frozenset({
+    "engine.enhance_scan",
+    "engine.batch_ocr",
+    "engine.guided_actions",
+})
+
 @lru_cache(maxsize=None)
 def _resolve(method: str):
     for module_name, handlers in HANDLER_MODULES.items():
@@ -449,6 +460,8 @@ def lazy_handler(method: str):
 def preload_handlers() -> None:
     """Warm feature modules after the JSON-RPC ping can already be served."""
     for module_name in HANDLER_MODULES:
+        if module_name in _DEFERRED_PRELOAD_MODULES:
+            continue
         try:
             import_module(module_name)
         except Exception as exc:  # keep the interactive server alive; RPC reports a feature import error if used

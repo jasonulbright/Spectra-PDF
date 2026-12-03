@@ -302,7 +302,7 @@ def test_both_containers_carry_the_handler_built_inside_the_bundle_step() -> Non
     assert conf["bundle"]["resources"]["../resources/shell"] == "shell"
     assert conf["build"]["beforeBundleCommand"] == "npm run build:shell-menu"
     shell_builder = (ROOT / "scripts" / "build-shell-menu.ps1").read_text(encoding="utf-8")
-    assert "sign-native-resources.ps1" in shell_builder
+    assert "sign-native-resources.ps1" not in shell_builder
     scripts = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["scripts"]
     assert "scripts/build-shell-menu.ps1" in scripts["build:shell-menu"]
     assert "scripts/build-shell-menu.ps1 -Prepare" in scripts["prepackage"]

@@ -38,6 +38,7 @@ pub const WAITER_EXE: &str = "spectrapdf-update-waiter.exe";
 pub const MACHINE_DIR: &str = "Spectra PDF Update";
 pub const MAIN_EXE: &str = "spectrapdf.exe";
 const FIRST_STAGED_INSTALLED_UPDATE: &str = "2026.1129.176";
+const MAX_PREPARE_DIAGNOSTIC_CHARS: usize = 512;
 #[cfg(windows)]
 const TRIAL_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
@@ -191,6 +192,16 @@ pub fn new_run_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+fn bounded_prepare_diagnostic(text: &str) -> Option<String> {
+    let detail: String = text
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_PREPARE_DIAGNOSTIC_CHARS)
+        .collect();
+    let detail = detail.trim();
+    (!detail.is_empty()).then(|| detail.to_string())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Outcome {
@@ -226,6 +237,9 @@ pub struct RunResult {
     pub activation_observed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial_process: Option<TrialProcess>,
+    /// Bounded internal detail from a failed preparation; never rendered raw to the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2142,6 +2156,17 @@ fn write_result(layout: &MachineLayout, result: &RunResult) {
 
 #[cfg(windows)]
 fn settle(layout: &MachineLayout, ids: &[String], outcome: Outcome, version: &str) {
+    settle_with_diagnostic(layout, ids, outcome, version, None);
+}
+
+#[cfg(windows)]
+fn settle_with_diagnostic(
+    layout: &MachineLayout,
+    ids: &[String],
+    outcome: Outcome,
+    version: &str,
+    diagnostic: Option<String>,
+) {
     for id in ids {
         write_result(
             layout,
@@ -2153,6 +2178,7 @@ fn settle(layout: &MachineLayout, ids: &[String], outcome: Outcome, version: &st
                 usable_at_ms: None,
                 activation_observed: false,
                 trial_process: None,
+                diagnostic: diagnostic.clone(),
             },
         );
     }
@@ -2827,6 +2853,7 @@ fn finish_trial(
         completed_at_ms: now_millis(), usable_at_ms: usable_at_ms.or(record.usable_at_ms),
         activation_observed: record.activation_observed,
         trial_process: record.candidate.clone(),
+        diagnostic: None,
     };
     super::portable_update::write_json(&layout.result_path(&record.run_id), &result)?;
     let _ = super::portable_update::write_json(&layout.last_result(), &result);
@@ -3181,11 +3208,11 @@ fn stage2_prepare(layout: &MachineLayout, instdir: &Path, ids: &[String]) -> i32
             )?;
             Ok(())
         })();
-        let result = match outcome {
-            Ok(()) => Outcome::Prepared,
-            Err(_) => Outcome::Failed,
+        let (result, diagnostic) = match outcome {
+            Ok(()) => (Outcome::Prepared, None),
+            Err(error) => (Outcome::Failed, bounded_prepare_diagnostic(&error)),
         };
-        settle(layout, std::slice::from_ref(id), result, &request.version);
+        settle_with_diagnostic(layout, std::slice::from_ref(id), result, &request.version, diagnostic);
         remove_inbox_prepare_run(layout, id);
         let _ = fs::remove_file(layout.verified.join(format!("{id}.zip")));
         let _ = fs::remove_file(layout.verified.join(format!("{id}.uninstall.exe")));
@@ -3347,25 +3374,39 @@ fn is_stage2_copy_name(name: &str) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn await_task_result(layout: &MachineLayout, run_id: &str, since_ms: u64) -> Option<Outcome> {
+pub(crate) fn await_task_result(layout: &MachineLayout, run_id: &str, since_ms: u64) -> Option<RunResult> {
     let started = Instant::now();
     let path = layout.result_path(run_id);
     let mut idle_since: Option<Instant> = None;
     while started.elapsed() < Duration::from_secs(90 * 60) {
         if let Some(result) = fresh_result(&path, since_ms) {
-            return Some(result.outcome);
+            return Some(result);
         }
         if started.elapsed() > Duration::from_secs(20) && !stage2_running() {
             let since = *idle_since.get_or_insert_with(Instant::now);
             if since.elapsed() > Duration::from_secs(10) {
-                return fresh_result(&path, since_ms).map(|r| r.outcome).or(Some(Outcome::Failed));
+                return Some(fresh_result(&path, since_ms).unwrap_or_else(|| failed_run_result(run_id)));
             }
         } else {
             idle_since = None;
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    Some(Outcome::Failed)
+    Some(failed_run_result(run_id))
+}
+
+#[cfg(windows)]
+fn failed_run_result(run_id: &str) -> RunResult {
+    RunResult {
+        run_id: run_id.to_string(),
+        outcome: Outcome::Failed,
+        version: String::new(),
+        completed_at_ms: 0,
+        usable_at_ms: None,
+        activation_observed: false,
+        trial_process: None,
+        diagnostic: None,
+    }
 }
 
 #[cfg(windows)]
@@ -3559,7 +3600,9 @@ pub fn await_update(args: &AwaitArgs) -> i32 {
             }
             terminal.as_ref().map_or(Outcome::Failed, |result| result.outcome)
         } else if run_task().is_ok() {
-            await_task_result(layout, &args.run_id, since_ms).unwrap_or(Outcome::Failed)
+            await_task_result(layout, &args.run_id, since_ms)
+                .map(|result| result.outcome)
+                .unwrap_or(Outcome::Failed)
         } else if waiter_uses_legacy_fallback(args.prepared_stage, Version::running()) {
             apply_through_prompt(args)
         } else {
@@ -4231,7 +4274,27 @@ mod tests {
             usable_at_ms: None,
             activation_observed: false,
             trial_process: None,
+            diagnostic: None,
         }
+    }
+
+    #[test]
+    fn prepare_diagnostics_are_bounded_and_old_results_remain_compatible() {
+        let input = format!("native load failed\r\n{}", "x".repeat(MAX_PREPARE_DIAGNOSTIC_CHARS + 100));
+        let diagnostic = bounded_prepare_diagnostic(&input).expect("diagnostic");
+        assert_eq!(diagnostic.len(), MAX_PREPARE_DIAGNOSTIC_CHARS);
+        assert!(!diagnostic.chars().any(char::is_control));
+        assert_eq!(bounded_prepare_diagnostic("\r\n\t"), None);
+
+        let mut with_detail = result("run", Outcome::Failed, 42);
+        with_detail.diagnostic = Some("bounded error detail".to_string());
+        let encoded = serde_json::to_vec(&with_detail).unwrap();
+        let decoded: RunResult = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.diagnostic.as_deref(), Some("bounded error detail"));
+
+        let old = br#"{"runId":"run","outcome":"failed","version":"","completedAtMs":42,"usableAtMs":null,"activationObserved":false,"trialProcess":null}"#;
+        let decoded: RunResult = serde_json::from_slice(old).unwrap();
+        assert_eq!(decoded.diagnostic, None);
     }
 
     #[test]

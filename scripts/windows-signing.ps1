@@ -44,6 +44,44 @@ function Get-SignToolPath {
     throw "signtool.exe (x64) was not found. Searched: $($roots -join '; ')"
 }
 
+# Identify native images by their PE headers, not their suffix. Vendor files
+# can use any extension, so an extension allow-list is not a complete audit.
+function Test-PortableExecutable {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        if ($stream.Length -lt 64) { return $false }
+        $reader = [System.IO.BinaryReader]::new($stream)
+        if ($reader.ReadUInt16() -ne 0x5A4D) { return $false } # MZ
+        $stream.Position = 0x3C
+        $peOffset = $reader.ReadInt32()
+        if ($peOffset -lt 64 -or $peOffset -gt ($stream.Length - 4)) { return $false }
+        $stream.Position = $peOffset
+        return $reader.ReadUInt32() -eq 0x00004550 # PE\0\0
+    } catch {
+        throw "Cannot inspect PE header for '$Path': $($_.Exception.Message)"
+    } finally {
+        if ($reader) { $reader.Dispose() } elseif ($stream) { $stream.Dispose() }
+    }
+}
+
+function Get-PortableExecutableFiles {
+    param([Parameter(Mandatory = $true)][string]$Root)
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
+        throw "PE inventory root not found: $Root"
+    }
+    $images = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+    $files = Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction Stop
+    foreach ($file in $files) {
+        if ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+        if (Test-PortableExecutable -Path $file.FullName) { $images.Add($file) }
+    }
+    return $images.ToArray()
+}
+
 # MakeAppx packs the File Explorer command packages. Same discovery as
 # signtool: the newest Windows SDK build directory, x64 host tools.
 function Get-MakeAppxPath {
@@ -191,7 +229,7 @@ function Test-SignedArtifact {
     # sign-windows.ps1.
     foreach ($segment in $parents) {
         if ($segment -ieq "Plugins" -or $segment -ieq "resources") {
-            return [System.IO.Path]::GetExtension($full) -in @(".pyd", ".dll", ".exe")
+            return Test-PortableExecutable -Path $full
         }
     }
 

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::portable_update::{self, entry_components, Layout, MAIN_EXE, UPDATE_DIR};
@@ -18,6 +18,8 @@ pub const INVENTORY_FILE: &str = "payload-files.txt";
 pub const INVENTORY_SIGNATURE_FILE: &str = "payload-files.txt.sig";
 const MAX_INVENTORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INVENTORY_ENTRIES: usize = 250_000;
+const MAX_STAGE_DIAGNOSTIC_BYTES: usize = 4096;
+const MAX_STAGE_DIAGNOSTIC_CHARS: usize = 512;
 const ALLOWED_EXTRA_FILES: [&str; 3] = ["uninstall.exe", "install-record.json", "install-record.json.tmp"];
 const LEGACY_LIBREOFFICE_PYTHON_ROOTS: [&str; 6] = [
     "libreoffice/program",
@@ -306,6 +308,7 @@ fn tree_size_kib(root: &Path) -> Option<u32> {
 /// Starts the prepared executable in its non-mutating validation mode. A
 /// timeout or process failure refuses the stage before it can become Ready.
 pub fn run_stage_check(stage: &Path, version: Version, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
     let exe = stage.join(MAIN_EXE);
     let mut child = Command::new(&exe)
         .arg(super::cli::STAGE_CHECK)
@@ -316,21 +319,77 @@ pub fn run_stage_check(stage: &Path, version: Version, timeout: Duration) -> Res
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("The staged version could not be started: {e}"))?;
-    let deadline = Instant::now() + timeout;
+    wait_for_stage_check(&mut child, deadline, "The staged version check")?;
+
+    // The executable check only validates the payload paths. Exercise the
+    // bundled Python and pikepdf core before the ready record is published,
+    // while the current installation is still untouched and usable.
+    let python = stage.join("python").join("python.exe");
+    let smoke = stage.join("engine").join("startup.py");
+    let mut child = Command::new(&python)
+        .arg("-I")
+        .arg("-B")
+        .arg(&smoke)
+        .current_dir(stage)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("The staged PDF engine could not be started: {e}"))?;
+    wait_for_python_stage_check(&mut child, deadline)
+}
+
+fn wait_for_python_stage_check(child: &mut Child, deadline: Instant) -> Result<(), String> {
+    let mut stderr = child.stderr.take().ok_or("The staged PDF engine diagnostic stream is unavailable")?;
+    let reader = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buffer = [0u8; 512];
+        loop {
+            match stderr.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let keep = read.min(MAX_STAGE_DIAGNOSTIC_BYTES.saturating_sub(captured.len()));
+                    captured.extend_from_slice(&buffer[..keep]);
+                }
+            }
+        }
+        bounded_stage_diagnostic(&String::from_utf8_lossy(&captured))
+    });
+
+    let result = wait_for_stage_check(child, deadline, "The staged PDF engine check");
+    let diagnostic = reader.join().ok().flatten();
+    match (result, diagnostic) {
+        (Ok(()), _) => Ok(()),
+        (Err(error), Some(detail)) => Err(format!("{error}: {detail}")),
+        (Err(error), None) => Err(error),
+    }
+}
+
+fn bounded_stage_diagnostic(text: &str) -> Option<String> {
+    let detail: String = text
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_STAGE_DIAGNOSTIC_CHARS)
+        .collect();
+    let detail = detail.trim();
+    (!detail.is_empty()).then(|| detail.to_string())
+}
+
+fn wait_for_stage_check(child: &mut Child, deadline: Instant, label: &str) -> Result<(), String> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("The staged version check ended with {status}")),
+            Ok(Some(status)) => return Err(format!("{label} ended with {status}")),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("The staged version check did not finish in time".to_string());
+                return Err(format!("{label} did not finish in time"));
             }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("The staged version check could not be watched: {error}"));
+                return Err(format!("{label} could not be watched: {error}"));
             }
         }
     }
@@ -552,6 +611,15 @@ fn validate_python_312_bytecode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_engine_diagnostic_is_bounded_and_contains_no_control_characters() {
+        let input = format!("native load failed\r\n{}", "x".repeat(MAX_STAGE_DIAGNOSTIC_CHARS + 100));
+        let diagnostic = bounded_stage_diagnostic(&input).expect("diagnostic");
+        assert_eq!(diagnostic.len(), MAX_STAGE_DIAGNOSTIC_CHARS);
+        assert!(!diagnostic.chars().any(char::is_control));
+        assert_eq!(bounded_stage_diagnostic("\r\n\t"), None);
+    }
 
     fn inventory() -> Vec<u8> {
         b"payload-files.txt\npayload-files.txt.sig\nspectrapdf.exe\nsubdir/file.dat\n".to_vec()
