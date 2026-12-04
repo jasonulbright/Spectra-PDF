@@ -157,14 +157,15 @@ jobs:
           Write-Host "status:    $($signed.Status)"
 
       # The bundler hands the sign command every binary it stages, vendored
-      # third-party payloads included. A probe under a resources tree proves
-      # the script refuses those before it reaches the certificate.
+      # third-party payloads included. This probe is outside both signed
+      # resource roots, so it must be refused before the signing service is
+      # called.
       - name: Refuse a probe outside the signed set
         shell: pwsh
         run: |
-          $staged = Join-Path $env:RUNNER_TEMP "resources\tesseract"
-          New-Item -ItemType Directory -Force -Path $staged | Out-Null
-          $target = Join-Path $staged "probe.dll"
+          $outside = Join-Path $env:RUNNER_TEMP "unsigned-outside-signed-roots"
+          New-Item -ItemType Directory -Force -Path $outside | Out-Null
+          $target = Join-Path $outside "probe.dll"
           Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "probe-unsigned.exe") -Destination $target -Force
           $output = node (Join-Path $env:RUNNER_TEMP "spawn-sign.js") $target
           $code = $LASTEXITCODE

@@ -80,8 +80,20 @@ describe('signalFirstPaint', () => {
       async () => { steps.push('trial'); return '0123456789abcdef0123456789abcdef'; },
       async () => { steps.push('ping'); return {}; },
       async () => { steps.push('commit'); return true; },
+      async () => { steps.push('pdf-engine'); return { ready: true }; },
     );
-    expect(steps).toEqual(['trial', 'ping', 'commit']);
+    expect(steps).toEqual(['trial', 'ping', 'pdf-engine', 'commit']);
+  });
+
+  it('keeps the rollback trial open when the native PDF engine is unavailable', async () => {
+    const confirm = vi.fn();
+    await expect(confirmTrialAfterUsablePing(
+      async () => '0123456789abcdef0123456789abcdef',
+      async () => ({}),
+      confirm,
+      async () => { throw new Error('pikepdf native core failed to load'); },
+    )).rejects.toThrow('pikepdf native core failed to load');
+    expect(confirm).not.toHaveBeenCalled();
   });
 
   it('does not ping or commit when this launch is not an update trial', async () => {

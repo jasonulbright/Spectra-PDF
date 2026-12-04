@@ -112,7 +112,7 @@ def test_an_empty_package_is_not_reported_as_a_success(tmp_dir, monkeypatch):
     src = os.path.join(tmp_dir, "s.pdf")
     _text_pdf(src)
 
-    def fake_convert(_soffice, _convert_to, _source, out_dir, want_ext):
+    def fake_convert(_soffice, _convert_to, _source, out_dir, want_ext, infilter=""):
         produced = Path(out_dir) / f"hollow{want_ext}"
         if want_ext == ".html":
             produced.write_bytes(b"<html><body>text</body></html>")

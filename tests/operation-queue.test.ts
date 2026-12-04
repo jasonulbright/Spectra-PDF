@@ -3,6 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import i18next from '../src/renderer/i18n';
 import type { QueueItem } from '../src/renderer/components/OperationQueue';
+import { registeredEngineMethods } from './helpers/engine-rpc-registry';
 import {
   DOCUMENTLESS_METHODS,
   FRIENDLY_NAMES,
@@ -49,10 +50,8 @@ describe('every engine method is classified', () => {
   const classified = (m: string): boolean => !isTrackableMethod(m) || Object.hasOwn(FRIENDLY_NAMES, m);
 
   it('covers every method the engine registers', () => {
-    const main = readFileSync(resolve(__dirname, '../src/engine/__main__.py'), 'utf8');
-    const registered = [...main.matchAll(/server\.register\("([a-z_0-9]+)"/g)].map((m) => m[1]);
-    expect(registered.length).toBeGreaterThan(200);
-    expect(registered.filter((m) => !classified(m))).toEqual([]);
+    expect(registeredEngineMethods.length).toBeGreaterThan(200);
+    expect(registeredEngineMethods.filter((m) => !classified(m))).toEqual([]);
   });
 
   it('covers every literal method id at a renderer call site', () => {

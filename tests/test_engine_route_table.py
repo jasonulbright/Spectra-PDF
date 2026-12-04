@@ -132,19 +132,15 @@ def _function(module: str, name: str, seen: frozenset = frozenset()):
 
 def _handlers() -> dict[str, list[str]]:
     """``method -> parameter names`` of every registered handler."""
-    tree = _parse("__main__")
-    imported = _imported(tree)
-    local = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+    from engine.rpc_methods import HANDLER_MODULES
+
     out: dict[str, list[str]] = {}
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "register"
-        ):
-            method = node.args[0].value
-            name = node.args[1].id
-            fn = _function("__main__", name) if name in local else _function(*imported[name])
+    main = _parse("__main__")
+    ping = next(n for n in main.body if isinstance(n, ast.FunctionDef) and n.name == "ping")
+    out["ping"] = []
+    for module, methods in HANDLER_MODULES.items():
+        for method, name in methods.items():
+            fn = _function(module.removeprefix("engine."), name)
             args = fn.args
             assert method not in out, f"method registered twice: {method}"
             out[method] = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]

@@ -337,11 +337,17 @@ pub async fn get_shell_menu_status() -> Result<ShellMenuStatus, String> {
 /// rejected invoke.
 #[tauri::command]
 pub async fn set_shell_menu_enabled(enabled: bool) -> Result<ShellMenuStatus, String> {
+    if !crate::commands::PlatformCapabilities::current().explorer_menu {
+        return Err("File Explorer commands are unavailable in this build".to_string());
+    }
     blocking(move || set_enabled(enabled)).await
 }
 
 #[tauri::command]
 pub async fn set_shell_menu_language(lng: String) -> Result<(), String> {
+    if !crate::commands::PlatformCapabilities::current().explorer_menu {
+        return Err("File Explorer commands are unavailable in this build".to_string());
+    }
     if crate::update_trial_blocks_user_state_mutation() {
         return Err("Explorer language is fenced until the update trial commits".to_string());
     }

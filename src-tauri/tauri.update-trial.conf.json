@@ -1,0 +1,15 @@
+{
+  "productName": "Spectra PDF Update Trial",
+  "identifier": "com.spectrapdf.update-trial",
+  "build": {
+    "features": ["update-test-source"],
+    "beforeBundleCommand": "npm run build:shell-menu && npm run check:build-flavor -- update-trial"
+  },
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installerHooks": "nsis-hooks-update-trial.nsh"
+      }
+    }
+  }
+}

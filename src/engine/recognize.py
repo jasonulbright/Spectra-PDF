@@ -128,9 +128,12 @@ def _picture_page_dpi(pdf, page) -> float | None:
 
     import pikepdf
 
-    from .mrc import _has_other_visible_content
     from .page_images import _walk_placements
     from .redact import IDENTITY, _resolve_resources
+    # Keep the per-page OCR path light: importing mrc here also imports NumPy
+    # and image-codec machinery, which can stall a background read while it
+    # holds the document's shared lock.
+    from .visible_content import has_other_visible_content
 
     if _draws_annotations(page):
         return None
@@ -143,7 +146,7 @@ def _picture_page_dpi(pdf, page) -> float | None:
     ]
     if len(placements) != 1 or placements[0].get("kind") not in ("xobject", "inline"):
         return None
-    if _has_other_visible_content(pdf, instructions, resources, None, inline_images=False):
+    if has_other_visible_content(pdf, instructions, resources, None, inline_images=False):
         return None
     placement = placements[0]
     a, b, c, d, _e, _f = (float(v) for v in placement["matrix"])

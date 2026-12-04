@@ -174,11 +174,11 @@ function Copy-Install([string]$root) {
     Write-Host "Copying LibreOffice from $root ..."
     if (Test-Path $DestDir) { Remove-Item $DestDir -Recurse -Force }
     New-Item -ItemType Directory -Force $DestDir | Out-Null
-    # The whole install tree is needed: program/ (soffice + libs), share/
-    # (filters, registry), presets/. A partial copy yields a runtime that
-    # imports PDFs but fails to write Office formats.
+    # Keep the support trees that soffice resolves beside program/: help/
+    # contains XSL files that PDF import reads even during headless export.
+    # share/ holds filters and registries; presets/ holds runtime settings.
     Copy-Item (Join-Path $root "program") (Join-Path $DestDir "program") -Recurse -Force
-    foreach ($sub in @("share", "presets")) {
+    foreach ($sub in @("share", "presets", "help")) {
         $p = Join-Path $root $sub
         if (Test-Path $p) { Copy-Item $p (Join-Path $DestDir $sub) -Recurse -Force }
     }

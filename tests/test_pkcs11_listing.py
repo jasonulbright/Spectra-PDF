@@ -151,7 +151,5 @@ def test_a_module_that_will_not_load_is_named(monkeypatch, module_file):
 
 
 def test_the_listing_is_a_registered_engine_method():
-    main = (Path(__file__).resolve().parent.parent / "src" / "engine" / "__main__.py").read_text(
-        encoding="utf-8"
-    )
-    assert 'server.register("list_pkcs11_certificates", list_pkcs11_certificates)' in main
+    from engine.rpc_methods import HANDLER_MODULES
+    assert HANDLER_MODULES["engine.signatures"]["list_pkcs11_certificates"] == "list_pkcs11_certificates"

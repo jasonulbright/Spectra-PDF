@@ -2000,7 +2000,7 @@ fn activate_update_trial_window(app: &AppHandle, main: tauri::WebviewWindow) -> 
     use std::time::{Duration, Instant};
     use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, IsWindowVisible, SetForegroundWindow,
+        IsWindowVisible, SetForegroundWindow,
     };
 
     let workspaces: Vec<_> = app.webview_windows().into_values()
@@ -2024,19 +2024,22 @@ fn activate_update_trial_window(app: &AppHandle, main: tauri::WebviewWindow) -> 
                     return Err("Windows did not enable the update trial window".into());
                 }
             }
-            callback_main.set_focus().map_err(|error| error.to_string())?;
+            // Foreground activation is best-effort. Windows can deny it when
+            // the user switched to another app during restart; visibility and
+            // enabled state prove the new window is ready without treating
+            // that foreground policy as an update failure.
+            let _ = callback_main.set_focus();
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 let _ = unsafe { SetForegroundWindow(main_hwnd) };
                 if unsafe {
                     IsWindowEnabled(main_hwnd).as_bool()
                         && IsWindowVisible(main_hwnd).as_bool()
-                        && GetForegroundWindow() == main_hwnd
                 } {
                     break;
                 }
                 if Instant::now() >= deadline {
-                    return Err("Windows did not activate the update trial window".into());
+                    return Err("Windows did not show and enable the update trial window".into());
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }

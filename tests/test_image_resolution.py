@@ -1,6 +1,7 @@
 """Tests for the document image-resolution summary."""
 
 import math
+import builtins
 import zlib
 
 import pikepdf
@@ -134,6 +135,28 @@ def test_a_document_with_no_images_reports_nulls(tmp_path):
     assert report["min_dpi"] is None
     assert report["median_dpi"] is None
     assert report["max_dpi"] is None
+    assert report["scan_pages"] == 0
+
+
+def test_small_placed_image_does_not_load_the_mrc_runtime(tmp_path, monkeypatch):
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(612, 792))
+    page.obj["/Resources"] = Dictionary(XObject=Dictionary(Im=_gray_image(pdf, 10, 10)))
+    page.Contents = pdf.make_stream(b"q 100 0 0 100 20 600 cm /Im Do Q")
+    src = tmp_path / "small-image.pdf"
+    pdf.save(src)
+    pdf.close()
+
+    original_import = builtins.__import__
+
+    def reject_mrc(name, *args, **kwargs):
+        if name == "engine.mrc":
+            raise AssertionError("a small illustration must not load the MRC runtime")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", reject_mrc)
+    report = summarize_image_resolution(str(src))
+    assert report["images"] == 1
     assert report["scan_pages"] == 0
 
 

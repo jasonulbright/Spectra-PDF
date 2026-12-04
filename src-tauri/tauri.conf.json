@@ -1,12 +1,12 @@
 {
   "$schema": "https://raw.githubusercontent.com/tauri-apps/tauri/dev/crates/tauri-cli/schema.json",
   "productName": "Spectra PDF",
-  "version": "2026.1130.176",
+  "version": "2026.1204.176",
   "identifier": "com.spectrapdf.app",
   "build": {
     "frontendDist": "../dist/renderer",
     "beforeBuildCommand": "npm run build:renderer",
-    "beforeBundleCommand": "npm run build:shell-menu",
+    "beforeBundleCommand": "npm run build:shell-menu && npm run check:build-flavor -- production",
     "beforeDevCommand": "npm run dev:renderer"
   },
   "app": {

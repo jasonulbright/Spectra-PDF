@@ -197,24 +197,13 @@ def _function(module: str, name: str, seen: frozenset = frozenset()):
 
 def _registered() -> dict:
     """``method -> (module, handler function node)``."""
-    tree = _parse("__main__")
-    imported = _imported(tree)
-    local = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
-    out = {}
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "register"
-        ):
-            method = node.args[0].value
-            name = node.args[1].id
-            assert method not in out, f"method registered twice: {method}"
-            if name in local:
-                out[method] = ("__main__", _function("__main__", name))
-            else:
-                module, attribute = imported[name]
-                out[method] = (_defining_module(module, attribute), _function(module, attribute))
+    from engine.rpc_methods import HANDLER_MODULES
+
+    out = {"ping": ("__main__", _function("__main__", "ping"))}
+    for module, methods in HANDLER_MODULES.items():
+        for method, name in methods.items():
+            module = module.removeprefix("engine.")
+            out[method] = (_defining_module(module, name), _function(module, name))
     return out
 
 

@@ -266,7 +266,7 @@ class TestTheSlideFont:
 
 class TestTheScanCheck:
     def test_text_a_form_draws_under_the_invisible_mode_is_invisible(self, tmp_dir):
-        from engine.mrc import _has_other_visible_content
+        from engine.visible_content import has_other_visible_content
         from engine.redact import _resolve_resources
 
         pdf = pikepdf.new()
@@ -281,7 +281,7 @@ class TestTheScanCheck:
         page.Contents = pdf.make_stream(b"q 3 Tr /Fm0 Do Q")
         with pikepdf.open(_save(pdf, tmp_dir, "ocr.pdf")) as doc:
             target = doc.pages[0]
-            visible = _has_other_visible_content(
+            visible = has_other_visible_content(
                 doc, list(pikepdf.parse_content_stream(target)), _resolve_resources(target), None
             )
         assert visible is False

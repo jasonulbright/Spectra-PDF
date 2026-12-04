@@ -11,10 +11,19 @@ fn main() {
     #[cfg(target_os = "linux")]
     spectrapdf_lib::private_temp_linux::adopt();
 
+    // The bundling hook uses this exit code to refuse an installer config
+    // paired with an executable built for the other updater identity.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.len() == 2 && argv[1] == "--spectrapdf-build-mode" {
+        #[cfg(feature = "update-test-source")]
+        std::process::exit(73);
+        #[cfg(not(feature = "update-test-source"))]
+        std::process::exit(74);
+    }
+
     // The scanner host is dispatched before anything else: it must not attach
     // a console, raise a dialog, or reach the parser, and its stdio carries a
     // protocol that any other output would corrupt.
-    let argv: Vec<String> = std::env::args().collect();
     #[cfg(any(windows, target_os = "linux"))]
     if spectrapdf_lib::scan_host::host_arg_present(&argv) {
         std::process::exit(spectrapdf_lib::scan_host::serve());

@@ -81,7 +81,8 @@ export const DIALOG_STRINGS = {
   'dialog.update.verifying': 'Verifying update…',
   'dialog.update.ready': 'Update ready — restart to install it.',
   'dialog.update.restartNow': 'Restart now',
-  'dialog.update.prepareFailed': 'The update could not be downloaded and verified. Spectra PDF tries again later.',
+  'dialog.update.prepareFailed':
+    'The update could not be prepared safely. Your current version remains usable while Spectra PDF retries. If Windows blocked a component, check Windows Security Protection history and Event Viewer > Microsoft > Windows > CodeIntegrity > Operational.',
   'dialog.update.appliedInstalled': 'Spectra PDF was updated to v{{version}}.',
   'dialog.update.appliedDeferred':
     'Update v{{version}} was not installed because Spectra PDF was still running. It is tried again later.',

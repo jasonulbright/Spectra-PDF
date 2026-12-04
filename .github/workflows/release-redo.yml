@@ -469,6 +469,18 @@ jobs:
           echo "signed=$signed" >> "$GITHUB_OUTPUT"
           echo "signing regime for ${{ inputs.tag }}: signed=$signed"
 
+      - name: Select the native payload signing regime from the tag's tree
+        id: native-signing-regime
+        shell: bash
+        run: |
+          if git cat-file -e HEAD:scripts/sign-native-resources.ps1 2>/dev/null; then
+            native=true
+          else
+            native=false
+          fi
+          echo "native=$native" >> "$GITHUB_OUTPUT"
+          echo "native payload signing regime for ${{ inputs.tag }}: native=$native"
+
       - name: Select the installed update asset regime from the tag's tree
         id: installed-update-regime
         shell: bash
@@ -566,6 +578,12 @@ jobs:
       - name: Vendor Ghostscript (unmodified upstream, SHA-256 pinned)
         if: hashFiles('scripts/bundle-ghostscript.ps1') != ''
         run: powershell -ExecutionPolicy Bypass -File scripts/bundle-ghostscript.ps1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Vendor GhostXPS (unmodified upstream, SHA-256 pinned)
+        if: hashFiles('scripts/bundle-ghostxps.ps1') != ''
+        run: powershell -ExecutionPolicy Bypass -File scripts/bundle-ghostxps.ps1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -681,6 +699,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "portable build failed (exit $LASTEXITCODE)" }
         shell: pwsh
 
+      - name: Verify signed vendor resource copies
+        if: steps.native-signing-regime.outputs.native == 'true'
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File verifier/scripts/verify-bundled-resource-copies.ps1 -SourceRoot resources/ghostscript -BundledRoot src-tauri/target/release/ghostscript
+          if ($LASTEXITCODE -ne 0) { throw 'bundled Ghostscript differs from the signed, pinned source files' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File verifier/scripts/verify-bundled-resource-copies.ps1 -SourceRoot resources/ghostxps -BundledRoot src-tauri/target/release/ghostxps
+          if ($LASTEXITCODE -ne 0) { throw 'bundled GhostXPS differs from the signed, pinned source files' }
+        shell: pwsh
+
       - name: Verify the portable tree against the installer's staging
         run: |
           $signing = @{}
@@ -688,6 +715,20 @@ jobs:
           if ('${{ steps.installed-update-regime.outputs.enabled }}' -ceq 'true') { $signing.IncludeInstalledUpdateArtifacts = $true }
           & ./verifier/scripts/build-portable-zip.ps1 -ProjectRoot . @signing -Verify src-tauri/target/release/bundle/portable/tree.staging
           if ($LASTEXITCODE -ne 0) { throw "portable verification failed (exit $LASTEXITCODE)" }
+        shell: pwsh
+
+      - name: Audit Authenticode signatures of shipped native components
+        if: steps.native-signing-regime.outputs.native == 'true'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File verifier/scripts/audit-native-signatures.ps1 -Root src-tauri/target/release/bundle/portable/tree.staging
+        shell: pwsh
+
+      - name: Audit Authenticode signatures of NSIS installer plugins
+        if: steps.native-signing-regime.outputs.native == 'true'
+        run: |
+          $installer = @(Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -File)
+          if ($installer.Count -ne 1) { throw "expected one installer to audit, found $($installer.Count)" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File verifier/scripts/audit-installer-native-signatures.ps1 -Installer $installer[0].FullName -PluginsOnly -RequiredNativeMemberPatterns '^python[\\/]Lib[\\/]site-packages[\\/]pikepdf[\\/]_core\.pyd$' -RequiredMemberExpectedSubjectCommonName $env:SPECTRAPDF_SIGN_SUBJECT_CN
+          if ($LASTEXITCODE -ne 0) { throw "installer native signature audit failed (exit $LASTEXITCODE)" }
         shell: pwsh
 
       - name: Portable payload notice map covers every declared resource

@@ -209,9 +209,9 @@ def test_doors_are_registered_and_kept_out_of_the_queue():
     import pathlib
 
     main = pathlib.Path(__file__).resolve().parent.parent / "src" / "engine" / "__main__.py"
-    text = main.read_text(encoding="utf-8")
-    assert 'server.register("sealed_plaintext", sealed_plaintext)' in text
-    assert 'server.register("sealed_reseal", sealed_reseal)' in text
+    from engine.rpc_methods import HANDLER_MODULES
+    assert HANDLER_MODULES["engine.sealed_edit"]["sealed_plaintext"] == "sealed_plaintext"
+    assert HANDLER_MODULES["engine.sealed_edit"]["sealed_reseal"] == "sealed_reseal"
     _assert_sealed_doors_bypass_the_queue(main.parent.parent / "renderer")
 
 

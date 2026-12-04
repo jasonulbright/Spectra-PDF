@@ -416,12 +416,15 @@ object_inspector.pointPage	exact	object_inspector	That point is not on this page
 ocr_layer.ocrWordsApply	exact	ocr_layer	No OCR words to apply.
 office_export.conversionWroteFileCarries	pattern	office_export	the conversion wrote a {{key}} file that carries no document content
 office_export.exportTakesOption	pattern	office_export	the {{key}} export takes no {{name}} option
+office_export.htmlExportFailed	pattern	office_export	HTML-to-{{v0}} export failed: {{exc}}
 office_export.inputFileEmpty	pattern	create_pdf,office_export,soffice	the input file is empty: {{file}}
 office_export.libreofficeAvailableSofficePath	exact	office_export,soffice	LibreOffice is not available (no soffice path)
 office_export.libreofficeConversionFailedExit	pattern	soffice	LibreOffice conversion failed (exit {{v0}}): {{v1}}
 office_export.libreofficeReportedSuccessFile	pattern	soffice	LibreOffice reported success but the file it wrote is empty ({{v0}})
 office_export.libreofficeReportedSuccessWrote	pattern	soffice	LibreOffice reported success but wrote no output (stderr: {{v0}})
 office_export.outputPathSameFile	exact	office_export,soffice	output path is the same file as the input
+office_export.pdfExportFailed	pattern	office_export	PDF-to-{{v0}} export failed: {{exc}}
+office_export.pdfHtmlImportFailed	pattern	office_export	PDF-to-HTML import failed: {{exc}}
 office_export.unsupportedExportFormat	pattern	office_export	unsupported export format {{fmt}} (have {{v1}})
 optional_content.optionalContentConfigurationCannot	exact	optional_content	Optional-content configuration cannot be preserved completely.
 outline.bookmarkActionPayloadMust	pattern	outline	bookmark '{{title}}': action payload must be a dictionary
@@ -682,6 +685,7 @@ reversion.pdfVersionCannotLowered	exact	reversion	The PDF version cannot be lowe
 reversion.pdfVersionChangeDid	exact	reversion	The PDF version change did not preserve the document's encryption.
 reversion.writtenPdfDoesDeclare	exact	reversion	The written PDF does not declare the requested version.
 rotate.rotationAngleMustMultiple	pattern	rotate	the rotation angle must be a multiple of 90 degrees, got {{angle}}
+rpc_methods.unknownEngineMethod	pattern	rpc_methods	Unknown engine method: {{method}}
 rtl_text.textContainsDirectionalFormatting	exact	rtl_text	text contains directional formatting characters that cannot be laid out
 sanitize.auditCouldReadDocument	pattern	sanitize	The audit could not read {{v0}}, so this document cannot be sanitized: {{v1}}
 sanitize.auditCouldReadPage	pattern	sanitize	The audit could not read {{v0}} on page {{v1}}, so this document cannot be sanitized: {{v2}}
@@ -702,6 +706,7 @@ search_regions.maxHitsMustPositive	exact	search_regions	max_hits must be a posit
 search_regions.pagesMustListPage	exact	enhance_scan,form_detect,headers,search_regions,slide_export,table_export,text_export	pages must be a list of page numbers or "all"
 separations.ghostscriptFoldedSpotColours	pattern	separations	Ghostscript folded {{n}} spot colors into process; raise the spot limit or reduce the document's spots.
 separations.ghostscriptSeparationRenderFailed	pattern	separations	Ghostscript separation render failed: {{v0}}
+separations.inkPlatesMustIdentical	exact	separations	ink plates must have identical dimensions
 separations.moreThanOneInk	pattern	separations	More than one ink in this document is shown as "{{text}}", so the name cannot say which one is meant.
 separations.pageDocument	pattern	flattener,object_inspector,outlines,separations	Page {{number}} is not in this document.
 separations.pageUsesColourSpace	pattern	separations	Page {{page}} uses a color space this engine cannot read, so the inks on it cannot all be established: {{detail}}

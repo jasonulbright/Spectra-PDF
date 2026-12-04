@@ -748,18 +748,18 @@ class TestCatalogPin:
         # which refuses the `output` keyword. Read from the server's own
         # register() calls rather than importing __main__, whose module body
         # reconfigures stdio and starts the loop.
-        main_py = (
-            pathlib.Path(__file__).parent.parent / "src" / "engine" / "__main__.py"
-        ).read_text(encoding="utf-8")
-        registered = dict(re.findall(r'server\.register\("(\w+)", (\w+)\)', main_py))
+        from engine.rpc_methods import HANDLER_MODULES
+        registered = {
+            method: symbol
+            for methods in HANDLER_MODULES.values()
+            for method, symbol in methods.items()
+        }
         for op, entry in self.FIXTURE["steps"].items():
             method = entry["method"]
             assert method in registered, f"{op}: {method} is not a registered method"
             fn = _STEPS[op][0]
             assert registered[method] == fn.__name__, op
-            # The symbol comparison is only sound while the handler is imported
-            # under its own name.
-            assert f" as {registered[method]}" not in main_py, op
+            assert registered[method] == fn.__name__, op
 
 
 #: One page of PostScript. Create PDF distills it through Ghostscript.

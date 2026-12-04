@@ -356,6 +356,11 @@ struct Inner {
     offer: Option<Offer>,
     staged: Option<Staged>,
     working: bool,
+    /// Startup restoration validates a prepared installed tree off-thread.
+    /// Checks wait until it completes so they cannot enqueue a second prepare
+    /// request while the recovered stage still owns its original run id.
+    restoring: bool,
+    deferred_check: Option<bool>,
     /// The user clicked Install for the current offer.
     clicked: bool,
     last_progress: Option<Instant>,
@@ -398,6 +403,8 @@ impl UpdateState {
                 offer: None,
                 staged: None,
                 working: false,
+                restoring: false,
+                deferred_check: None,
                 clicked: false,
                 last_progress: None,
             }),
@@ -619,20 +626,23 @@ async fn check(app: AppHandle, automatic: bool) -> Result<Option<CheckResult>, U
         publish(&app);
         return Err(UpdateError::new(FailureKind::Disabled, "Updates are turned off by policy"));
     }
-    {
-        let mut inner = state.lock();
-        if automatic && !launch_check_allowed(inner.policy, inner.prefs) {
-            return Ok(None);
-        }
-        match inner.phase {
-            Phase::Checking => return Ok(inner.version.map(|v| CheckResult { version: v.to_string() })),
-            Phase::Downloading | Phase::Verifying | Phase::Ready => {
-                return Ok(inner.version.map(|v| CheckResult { version: v.to_string() }))
+    let mut waited_for_check = false;
+    loop {
+        let decision = {
+            let mut inner = state.lock();
+            decide_check_start(&mut inner, automatic, waited_for_check)
+        };
+        match decision {
+            CheckStart::Start => break,
+            CheckStart::WaitForRestore => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            _ => {}
+            CheckStart::WaitForCheck => {
+                waited_for_check = true;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            CheckStart::Return(result) => return result,
         }
-        inner.phase = Phase::Checking;
-        inner.failure = None;
     }
     publish(&app);
     let manifest = match fetch_manifest().await {
@@ -707,6 +717,58 @@ async fn check(app: AppHandle, automatic: bool) -> Result<Option<CheckResult>, U
 /// that began during the check owns the state.
 fn check_may_settle(phase: Phase, working: bool) -> bool {
     phase == Phase::Checking && !working
+}
+
+enum CheckStart {
+    Start,
+    WaitForRestore,
+    WaitForCheck,
+    Return(Result<Option<CheckResult>, UpdateError>),
+}
+
+fn decide_check_start(inner: &mut Inner, automatic: bool, waited_for_check: bool) -> CheckStart {
+    if inner.restoring {
+        if automatic {
+            defer_check(inner);
+            return CheckStart::Return(Ok(None));
+        }
+        return CheckStart::WaitForRestore;
+    }
+    if automatic && !launch_check_allowed(inner.policy, inner.prefs) {
+        return CheckStart::Return(Ok(None));
+    }
+    if waited_for_check && inner.phase != Phase::Checking {
+        return CheckStart::Return(match inner.phase {
+            Phase::Available | Phase::Downloading | Phase::Verifying | Phase::Ready => {
+                Ok(inner.version.map(|v| CheckResult { version: v.to_string() }))
+            }
+            Phase::Failed => Err(UpdateError::new(
+                inner.failure.unwrap_or(FailureKind::Other),
+                "The update check failed while another check was running",
+            )),
+            _ => Ok(None),
+        });
+    }
+    match inner.phase {
+        Phase::Checking => {
+            return if automatic { CheckStart::Return(Ok(None)) } else { CheckStart::WaitForCheck };
+        }
+        Phase::Downloading | Phase::Verifying | Phase::Ready => {
+            return CheckStart::Return(Ok(inner.version.map(|v| CheckResult { version: v.to_string() })));
+        }
+        _ => {}
+    }
+    inner.phase = Phase::Checking;
+    inner.failure = None;
+    CheckStart::Start
+}
+
+fn defer_check(inner: &mut Inner) -> bool {
+    if !inner.restoring {
+        return false;
+    }
+    inner.deferred_check = Some(true);
+    true
 }
 
 fn verify_manifest_signature(encoded: &str, artifact: Artifact, version: Version) -> Result<(), UpdateError> {
@@ -1110,8 +1172,11 @@ async fn prepare_installed_package(
         let since_ms = system::now_millis();
         system::run_task().map_err(UpdateError::other)?;
         match system::await_task_result(&layout, &run_id, since_ms) {
-            Some(system::Outcome::Prepared) => Ok(()),
-            Some(system::Outcome::Failed) => Err(UpdateError::other("The SYSTEM updater could not prepare this release")),
+            Some(result) if result.outcome == system::Outcome::Prepared => Ok(()),
+            Some(result) if result.outcome == system::Outcome::Failed => {
+                let detail = result.diagnostic.map(|detail| format!(": {detail}")).unwrap_or_default();
+                Err(UpdateError::other(format!("The SYSTEM updater could not prepare this release{detail}")))
+            }
             Some(_) => Err(UpdateError::other("The SYSTEM updater returned an unexpected preparation result")),
             None => Err(UpdateError::other("The SYSTEM updater did not report a preparation result")),
         }
@@ -1342,6 +1407,7 @@ fn restore_portable_in(layout: &Layout) -> Restored {
 /// reads the outcome of the last apply, and restores a staged update.
 pub fn on_launch(app: &AppHandle) {
     let app = app.clone();
+    app.state::<UpdateState>().lock().restoring = true;
     std::thread::spawn(move || {
         let state = app.state::<UpdateState>();
         state.refresh_policy();
@@ -1350,7 +1416,7 @@ pub fn on_launch(app: &AppHandle) {
             ContainerKind::Portable => restore_portable(),
             ContainerKind::Unsupported => Restored::default(),
         };
-        {
+        let deferred_check = {
             let mut inner = state.lock();
             inner.last_apply = last;
             inner.failed = failed;
@@ -1361,8 +1427,16 @@ pub fn on_launch(app: &AppHandle) {
                     inner.staged = Some(staged);
                 }
             }
-        }
+            inner.restoring = false;
+            inner.deferred_check.take()
+        };
         publish(&app);
+        if let Some(automatic) = deferred_check {
+            let checker = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = check(checker, automatic).await;
+            });
+        }
         #[cfg(windows)]
         if matches!(state.container(), ContainerKind::Installed) {
             system::retry_size_registration_on_launch();
@@ -1600,6 +1674,47 @@ mod tests {
         for phase in [Phase::Idle, Phase::Available, Phase::Downloading, Phase::Verifying, Phase::Ready, Phase::Failed] {
             assert!(!check_may_settle(phase, false), "{phase:?}");
         }
+    }
+
+    #[test]
+    fn automatic_checks_defer_and_manual_checks_wait_during_restore() {
+        let state = UpdateState::new();
+        let mut inner = state.lock();
+        inner.restoring = true;
+        assert!(matches!(decide_check_start(&mut inner, false, false), CheckStart::WaitForRestore));
+        assert_eq!(inner.deferred_check, None, "manual checks wait in their own request");
+        assert!(defer_check(&mut inner));
+        assert_eq!(inner.deferred_check, Some(true));
+        assert!(defer_check(&mut inner));
+        assert_eq!(inner.deferred_check, Some(true));
+        inner.restoring = false;
+        assert!(!defer_check(&mut inner));
+        assert_eq!(inner.deferred_check.take(), Some(true));
+    }
+
+    #[test]
+    fn manual_check_waits_for_an_in_flight_check_and_reads_its_final_state() {
+        let state = UpdateState::new();
+        let mut inner = state.lock();
+        inner.phase = Phase::Available;
+        inner.version = Some(Version::parse("2026.1203.999").unwrap());
+        assert!(matches!(decide_check_start(&mut inner, false, false), CheckStart::Start));
+        assert_eq!(inner.phase, Phase::Checking);
+        assert_eq!(inner.version, Version::parse("2026.1203.999"), "the prior offer is still only cached UI state");
+
+        // A concurrent manual request must not return that cached version as
+        // the result of the fresh check. Automatic checks remain non-blocking.
+        assert!(matches!(decide_check_start(&mut inner, false, false), CheckStart::WaitForCheck));
+        assert!(matches!(decide_check_start(&mut inner, true, false), CheckStart::Return(Ok(None))));
+
+        // Once the in-flight check settles with no offer, the waiting caller
+        // reads the final state instead of the old Available value.
+        inner.phase = Phase::Idle;
+        inner.version = None;
+        assert!(matches!(
+            decide_check_start(&mut inner, false, true),
+            CheckStart::Return(Ok(None))
+        ));
     }
 
     const ON: Prefs = Prefs {

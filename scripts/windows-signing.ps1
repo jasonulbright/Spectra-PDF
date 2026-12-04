@@ -44,6 +44,44 @@ function Get-SignToolPath {
     throw "signtool.exe (x64) was not found. Searched: $($roots -join '; ')"
 }
 
+# Identify native images by their PE headers, not their suffix. Vendor files
+# can use any extension, so an extension allow-list is not a complete audit.
+function Test-PortableExecutable {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        if ($stream.Length -lt 64) { return $false }
+        $reader = [System.IO.BinaryReader]::new($stream)
+        if ($reader.ReadUInt16() -ne 0x5A4D) { return $false } # MZ
+        $stream.Position = 0x3C
+        $peOffset = $reader.ReadInt32()
+        if ($peOffset -lt 64 -or $peOffset -gt ($stream.Length - 4)) { return $false }
+        $stream.Position = $peOffset
+        return $reader.ReadUInt32() -eq 0x00004550 # PE\0\0
+    } catch {
+        throw "Cannot inspect PE header for '$Path': $($_.Exception.Message)"
+    } finally {
+        if ($reader) { $reader.Dispose() } elseif ($stream) { $stream.Dispose() }
+    }
+}
+
+function Get-PortableExecutableFiles {
+    param([Parameter(Mandatory = $true)][string]$Root)
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
+        throw "PE inventory root not found: $Root"
+    }
+    $images = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+    $files = Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction Stop
+    foreach ($file in $files) {
+        if ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+        if (Test-PortableExecutable -Path $file.FullName) { $images.Add($file) }
+    }
+    return $images.ToArray()
+}
+
 # MakeAppx packs the File Explorer command packages. Same discovery as
 # signtool: the newest Windows SDK build directory, x64 host tools.
 function Get-MakeAppxPath {
@@ -166,10 +204,11 @@ function Assert-AuthenticodeSigned {
 # produces or stages -- NSIS plugin DLLs and every unsigned exe/dll among the
 # vendored resources included -- and only these are ours to sign: the app
 # executable, the installer, the uninstaller, and the File Explorer command
-# handler and its packages, which scripts/build-shell-menu.ps1 signs at their
-# build paths before copying them under `resources`. Signing a third party's
-# binary re-attributes it; signing an NSIS plugin changes bytes the toolchain
-# ships.
+# handler and its packages, plus unsigned native resources and NSIS plugins
+# (.pyd, .dll, .exe).
+
+# Valid vendor signatures are preserved. Unsigned plugins receive our
+# signature before packaging.
 #
 # The decision is path-based so it holds for a file that does not exist yet.
 # Paths arrive with mixed separators and unresolved `..` segments, so they are
@@ -185,10 +224,13 @@ function Test-SignedArtifact {
     $segments = @($full.Split('\') | Where-Object { $_ })
     $parents = @($segments | Select-Object -SkipLast 1)
 
-    # Staged third-party payloads: the vendored resource tree and the NSIS
-    # plugin copy. Nothing under either is ever ours.
+    # Native resource payloads and NSIS plugins are signed when needed to
+    # satisfy Smart App Control. Valid vendor signatures are preserved by
+    # sign-windows.ps1.
     foreach ($segment in $parents) {
-        if ($segment -ieq "resources" -or $segment -ieq "Plugins") { return $false }
+        if ($segment -ieq "Plugins" -or $segment -ieq "resources") {
+            return Test-PortableExecutable -Path $full
+        }
     }
 
     $parent = if ($segments.Count -ge 2) { $segments[-2] } else { "" }

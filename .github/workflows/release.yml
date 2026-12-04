@@ -623,8 +623,8 @@ jobs:
             throw "built CLI did not validate the fixture: $(Get-Content $stdout -Raw)"
           }
 
-      # The bundled Ghostscript beside the built CLI holds the pinned upstream
-      # bytes, and serves one Ghostscript command with nothing configured.
+      # The bundled Ghostscript beside the built CLI matches the signed source
+      # copy and serves one Ghostscript command with nothing configured.
       - name: Built CLI runs the bundled Ghostscript
         timeout-minutes: 3
         shell: pwsh
@@ -633,16 +633,12 @@ jobs:
           $exe = 'src-tauri/target/release/spectrapdf.exe'
           $fixture = 'tests/fixtures/sample.pdf'
           if (-not (Test-Path -LiteralPath $gs -PathType Leaf)) { throw 'bundled Ghostscript is missing' }
-          # resources/ghostscript is what the installer and the zip pack; the
-          # copy beside the built CLI is what the smoke below runs.
-          foreach ($tree in @('resources/ghostscript', 'src-tauri/target/release/ghostscript')) {
-            powershell -ExecutionPolicy Bypass -File scripts/bundle-ghostscript.ps1 -GateOnly -DestDir $tree
-            if ($LASTEXITCODE -ne 0) { throw "$tree does not match the pinned Ghostscript files (exit $LASTEXITCODE)" }
-          }
-          foreach ($tree in @('resources/ghostxps', 'src-tauri/target/release/ghostxps')) {
-            powershell -ExecutionPolicy Bypass -File scripts/bundle-ghostxps.ps1 -GateOnly -DestDir $tree
-            if ($LASTEXITCODE -ne 0) { throw "$tree does not match the pinned GhostXPS files (exit $LASTEXITCODE)" }
-          }
+          # Raw pin checks run in sign-native-resources.ps1 before Authenticode
+          # changes the PE hashes. Prove Tauri copied those signed files intact.
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-bundled-resource-copies.ps1 -SourceRoot resources/ghostscript -BundledRoot src-tauri/target/release/ghostscript
+          if ($LASTEXITCODE -ne 0) { throw 'bundled Ghostscript differs from the signed, pinned source files' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-bundled-resource-copies.ps1 -SourceRoot resources/ghostxps -BundledRoot src-tauri/target/release/ghostxps
+          if ($LASTEXITCODE -ne 0) { throw 'bundled GhostXPS differs from the signed, pinned source files' }
           Remove-Item Env:SPECTRAPDF_GS_PATH -ErrorAction SilentlyContinue
           $statusOut = Join-Path $env:RUNNER_TEMP 'spectrapdf-gs-status.out'
           $statusErr = Join-Path $env:RUNNER_TEMP 'spectrapdf-gs-status.err'
@@ -692,6 +688,18 @@ jobs:
       # than assuming it.
       - name: Verify the portable tree against the installer's staging
         run: powershell -ExecutionPolicy Bypass -File scripts/build-portable-zip.ps1 -ExpectSigned -IncludeInstalledUpdateArtifacts -Verify src-tauri/target/release/bundle/portable/tree.staging
+        shell: pwsh
+
+      - name: Audit Authenticode signatures of shipped native components
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/audit-native-signatures.ps1 -Root src-tauri/target/release/bundle/portable/tree.staging
+        shell: pwsh
+
+      - name: Audit Authenticode signatures of NSIS installer plugins
+        run: |
+          $installer = @(Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -File)
+          if ($installer.Count -ne 1) { throw "expected one installer to audit, found $($installer.Count)" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/audit-installer-native-signatures.ps1 -Installer $installer[0].FullName -PluginsOnly -RequiredNativeMemberPatterns '^python[\\/]Lib[\\/]site-packages[\\/]pikepdf[\\/]_core\.pyd$' -RequiredMemberExpectedSubjectCommonName $env:SPECTRAPDF_SIGN_SUBJECT_CN
+          if ($LASTEXITCODE -ne 0) { throw "installer native signature audit failed (exit $LASTEXITCODE)" }
         shell: pwsh
 
       - name: Portable payload notice map covers every declared resource

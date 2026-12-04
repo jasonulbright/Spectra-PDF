@@ -30,14 +30,31 @@ use super::source::Artifact;
 use super::verify;
 use super::version::Version;
 
+#[cfg(not(feature = "update-test-source"))]
 pub const TASK_PARENT: &str = "\\Spectra PDF";
+#[cfg(not(feature = "update-test-source"))]
 pub const TASK_FOLDER: &str = "\\Spectra PDF\\System";
+#[cfg(not(feature = "update-test-source"))]
 pub const TASK_PATH: &str = "\\Spectra PDF\\System\\Update";
+#[cfg(feature = "update-test-source")]
+pub const TASK_PARENT: &str = "\\Spectra PDF Update Trial";
+#[cfg(feature = "update-test-source")]
+pub const TASK_FOLDER: &str = "\\Spectra PDF Update Trial\\System";
+#[cfg(feature = "update-test-source")]
+pub const TASK_PATH: &str = "\\Spectra PDF Update Trial\\System\\Update";
 pub const STAGE2_EXE: &str = "spectrapdf-update.exe";
 pub const WAITER_EXE: &str = "spectrapdf-update-waiter.exe";
+#[cfg(not(feature = "update-test-source"))]
 pub const MACHINE_DIR: &str = "Spectra PDF Update";
+#[cfg(feature = "update-test-source")]
+pub const MACHINE_DIR: &str = "Spectra PDF Update Trial";
+#[cfg(not(feature = "update-test-source"))]
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF";
+#[cfg(feature = "update-test-source")]
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF Update Trial";
 pub const MAIN_EXE: &str = "spectrapdf.exe";
 const FIRST_STAGED_INSTALLED_UPDATE: &str = "2026.1129.176";
+const MAX_PREPARE_DIAGNOSTIC_CHARS: usize = 512;
 #[cfg(windows)]
 const TRIAL_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
@@ -191,6 +208,16 @@ pub fn new_run_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+fn bounded_prepare_diagnostic(text: &str) -> Option<String> {
+    let detail: String = text
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_PREPARE_DIAGNOSTIC_CHARS)
+        .collect();
+    let detail = detail.trim();
+    (!detail.is_empty()).then(|| detail.to_string())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Outcome {
@@ -226,6 +253,9 @@ pub struct RunResult {
     pub activation_observed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial_process: Option<TrialProcess>,
+    /// Bounded internal detail from a failed preparation; never rendered raw to the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2142,6 +2172,17 @@ fn write_result(layout: &MachineLayout, result: &RunResult) {
 
 #[cfg(windows)]
 fn settle(layout: &MachineLayout, ids: &[String], outcome: Outcome, version: &str) {
+    settle_with_diagnostic(layout, ids, outcome, version, None);
+}
+
+#[cfg(windows)]
+fn settle_with_diagnostic(
+    layout: &MachineLayout,
+    ids: &[String],
+    outcome: Outcome,
+    version: &str,
+    diagnostic: Option<String>,
+) {
     for id in ids {
         write_result(
             layout,
@@ -2153,6 +2194,7 @@ fn settle(layout: &MachineLayout, ids: &[String], outcome: Outcome, version: &st
                 usable_at_ms: None,
                 activation_observed: false,
                 trial_process: None,
+                diagnostic: diagnostic.clone(),
             },
         );
     }
@@ -2666,7 +2708,7 @@ fn update_uninstall_display_version(version: &str) -> Result<(), String> {
     };
 
     let key_name: Vec<u16> = std::ffi::OsStr::new(
-        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF",
+        UNINSTALL_KEY,
     ).encode_wide().chain(Some(0)).collect();
     let value_name: Vec<u16> = "DisplayVersion".encode_utf16().chain(Some(0)).collect();
     let value: Vec<u16> = version.encode_utf16().chain(Some(0)).collect();
@@ -2721,7 +2763,7 @@ fn update_uninstall_estimated_size(size_kib: u32) -> Result<(), String> {
     };
 
     let key_name: Vec<u16> = std::ffi::OsStr::new(
-        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF",
+        UNINSTALL_KEY,
     ).encode_wide().chain(Some(0)).collect();
     let value_name: Vec<u16> = "EstimatedSize".encode_utf16().chain(Some(0)).collect();
     let bytes = size_kib.to_le_bytes();
@@ -2827,6 +2869,7 @@ fn finish_trial(
         completed_at_ms: now_millis(), usable_at_ms: usable_at_ms.or(record.usable_at_ms),
         activation_observed: record.activation_observed,
         trial_process: record.candidate.clone(),
+        diagnostic: None,
     };
     super::portable_update::write_json(&layout.result_path(&record.run_id), &result)?;
     let _ = super::portable_update::write_json(&layout.last_result(), &result);
@@ -3181,11 +3224,11 @@ fn stage2_prepare(layout: &MachineLayout, instdir: &Path, ids: &[String]) -> i32
             )?;
             Ok(())
         })();
-        let result = match outcome {
-            Ok(()) => Outcome::Prepared,
-            Err(_) => Outcome::Failed,
+        let (result, diagnostic) = match outcome {
+            Ok(()) => (Outcome::Prepared, None),
+            Err(error) => (Outcome::Failed, bounded_prepare_diagnostic(&error)),
         };
-        settle(layout, std::slice::from_ref(id), result, &request.version);
+        settle_with_diagnostic(layout, std::slice::from_ref(id), result, &request.version, diagnostic);
         remove_inbox_prepare_run(layout, id);
         let _ = fs::remove_file(layout.verified.join(format!("{id}.zip")));
         let _ = fs::remove_file(layout.verified.join(format!("{id}.uninstall.exe")));
@@ -3347,25 +3390,39 @@ fn is_stage2_copy_name(name: &str) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn await_task_result(layout: &MachineLayout, run_id: &str, since_ms: u64) -> Option<Outcome> {
+pub(crate) fn await_task_result(layout: &MachineLayout, run_id: &str, since_ms: u64) -> Option<RunResult> {
     let started = Instant::now();
     let path = layout.result_path(run_id);
     let mut idle_since: Option<Instant> = None;
     while started.elapsed() < Duration::from_secs(90 * 60) {
         if let Some(result) = fresh_result(&path, since_ms) {
-            return Some(result.outcome);
+            return Some(result);
         }
         if started.elapsed() > Duration::from_secs(20) && !stage2_running() {
             let since = *idle_since.get_or_insert_with(Instant::now);
             if since.elapsed() > Duration::from_secs(10) {
-                return fresh_result(&path, since_ms).map(|r| r.outcome).or(Some(Outcome::Failed));
+                return Some(fresh_result(&path, since_ms).unwrap_or_else(|| failed_run_result(run_id)));
             }
         } else {
             idle_since = None;
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    Some(Outcome::Failed)
+    Some(failed_run_result(run_id))
+}
+
+#[cfg(windows)]
+fn failed_run_result(run_id: &str) -> RunResult {
+    RunResult {
+        run_id: run_id.to_string(),
+        outcome: Outcome::Failed,
+        version: String::new(),
+        completed_at_ms: 0,
+        usable_at_ms: None,
+        activation_observed: false,
+        trial_process: None,
+        diagnostic: None,
+    }
 }
 
 #[cfg(windows)]
@@ -3559,7 +3616,9 @@ pub fn await_update(args: &AwaitArgs) -> i32 {
             }
             terminal.as_ref().map_or(Outcome::Failed, |result| result.outcome)
         } else if run_task().is_ok() {
-            await_task_result(layout, &args.run_id, since_ms).unwrap_or(Outcome::Failed)
+            await_task_result(layout, &args.run_id, since_ms)
+                .map(|result| result.outcome)
+                .unwrap_or(Outcome::Failed)
         } else if waiter_uses_legacy_fallback(args.prepared_stage, Version::running()) {
             apply_through_prompt(args)
         } else {
@@ -3664,6 +3723,32 @@ pub fn await_update(args: &AwaitArgs) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_source_uses_an_isolated_system_task_and_machine_data_root() {
+        #[cfg(feature = "update-test-source")]
+        {
+            assert_eq!(TASK_PARENT, "\\Spectra PDF Update Trial");
+            assert_eq!(TASK_FOLDER, "\\Spectra PDF Update Trial\\System");
+            assert_eq!(TASK_PATH, "\\Spectra PDF Update Trial\\System\\Update");
+            assert_eq!(MACHINE_DIR, "Spectra PDF Update Trial");
+            assert_eq!(
+                UNINSTALL_KEY,
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF Update Trial"
+            );
+        }
+        #[cfg(not(feature = "update-test-source"))]
+        {
+            assert_eq!(TASK_PARENT, "\\Spectra PDF");
+            assert_eq!(TASK_FOLDER, "\\Spectra PDF\\System");
+            assert_eq!(TASK_PATH, "\\Spectra PDF\\System\\Update");
+            assert_eq!(MACHINE_DIR, "Spectra PDF Update");
+            assert_eq!(
+                UNINSTALL_KEY,
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF"
+            );
+        }
+    }
 
     #[test]
     fn update_apply_request_is_bound_to_its_user_and_session() {
@@ -4041,12 +4126,15 @@ mod tests {
         let callback = activation.find("app.run_on_main_thread").unwrap();
         let enable = activation.find("EnableWindow(hwnd, true)").unwrap();
         let native_focus = activation.find("SetForegroundWindow(main_hwnd)").unwrap();
-        let observed_focus = activation.find("GetForegroundWindow() == main_hwnd").unwrap();
         let durable_activation = activation.find("report_trial_input_confirmed()").unwrap();
         let release = activation.find("release_trial_input()").unwrap();
         let callback_return = activation.find("send.send(result)").unwrap();
-        assert!(callback < enable && enable < native_focus && native_focus < observed_focus);
-        assert!(observed_focus < durable_activation && durable_activation < release && release < callback_return);
+        let visible = activation.find("IsWindowVisible(main_hwnd)").unwrap();
+        let enabled = activation.find("IsWindowEnabled(main_hwnd)").unwrap();
+        assert!(callback < enable && enable < native_focus && native_focus < visible && visible < durable_activation);
+        assert!(enabled < durable_activation && durable_activation < release && release < callback_return);
+        assert!(!activation.contains("GetForegroundWindow"),
+            "foreground restrictions must not reject an otherwise visible and input-ready candidate");
     }
 
     #[cfg(windows)]
@@ -4177,7 +4265,10 @@ mod tests {
     #[test]
     fn the_system_installer_gets_a_private_temp_folder() {
         let layout = MachineLayout::under(Path::new(r"C:\ProgramData"));
-        assert_eq!(layout.installer_temp, Path::new(r"C:\ProgramData\Spectra PDF Update\temp"));
+        assert_eq!(
+            layout.installer_temp,
+            Path::new(r"C:\ProgramData").join(MACHINE_DIR).join("temp")
+        );
         let env = installer_environment(&layout.installer_temp);
         assert_eq!(env[0], ("TEMP", layout.installer_temp.clone()));
         assert_eq!(env[1], ("TMP", layout.installer_temp.clone()));
@@ -4231,7 +4322,27 @@ mod tests {
             usable_at_ms: None,
             activation_observed: false,
             trial_process: None,
+            diagnostic: None,
         }
+    }
+
+    #[test]
+    fn prepare_diagnostics_are_bounded_and_old_results_remain_compatible() {
+        let input = format!("native load failed\r\n{}", "x".repeat(MAX_PREPARE_DIAGNOSTIC_CHARS + 100));
+        let diagnostic = bounded_prepare_diagnostic(&input).expect("diagnostic");
+        assert_eq!(diagnostic.len(), MAX_PREPARE_DIAGNOSTIC_CHARS);
+        assert!(!diagnostic.chars().any(char::is_control));
+        assert_eq!(bounded_prepare_diagnostic("\r\n\t"), None);
+
+        let mut with_detail = result("run", Outcome::Failed, 42);
+        with_detail.diagnostic = Some("bounded error detail".to_string());
+        let encoded = serde_json::to_vec(&with_detail).unwrap();
+        let decoded: RunResult = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.diagnostic.as_deref(), Some("bounded error detail"));
+
+        let old = br#"{"runId":"run","outcome":"failed","version":"","completedAtMs":42,"usableAtMs":null,"activationObserved":false,"trialProcess":null}"#;
+        let decoded: RunResult = serde_json::from_slice(old).unwrap();
+        assert_eq!(decoded.diagnostic, None);
     }
 
     #[test]

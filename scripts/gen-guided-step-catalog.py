@@ -40,10 +40,14 @@ def registered_methods() -> dict[str, str]:
     Read from the server's own register() calls: importing `engine.__main__`
     would run its module body, which reconfigures stdio and starts the loop.
     """
-    main_py = (ROOT / "src" / "engine" / "__main__.py").read_text(encoding="utf-8")
+    if str(ROOT / "src") not in sys.path:
+        sys.path.insert(0, str(ROOT / "src"))
+    from engine.rpc_methods import HANDLER_MODULES
+
     return {
-        symbol: name
-        for name, symbol in re.findall(r'server\.register\("(\w+)", (\w+)\)', main_py)
+        symbol: method
+        for methods in HANDLER_MODULES.values()
+        for method, symbol in methods.items()
     }
 
 

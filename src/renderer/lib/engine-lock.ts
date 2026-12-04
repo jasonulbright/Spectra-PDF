@@ -56,6 +56,7 @@ type TableMode = 'S' | 'X' | `X:${string}`;
  */
 export const ENGINE_LOCK_TABLE: Readonly<Record<string, Readonly<Record<string, TableMode>>>> = {
   ping: {},
+  verify_pdf_engine: {},
   merge: { files: 'S', output: 'X' },
   split: { file: 'S', output_dir: 'X', output: 'X', output_paths: 'X' },
   split_plan: { file: 'S', destination_dir: 'S' },

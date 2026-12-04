@@ -2,6 +2,7 @@
 // param coercion, and the localStorage round trip (stubbed — no DOM env).
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { registeredEngineMethods } from './helpers/engine-rpc-registry';
 import { resolve } from 'node:path';
 import {
   STEP_CATALOG,
@@ -613,10 +614,7 @@ describe('the two step catalogs are pinned against each other', () => {
     // `preflight` named the check rather than the fixups. The fixture's
     // `method` is derived from `_STEPS`, so agreeing with it is agreeing with
     // what a folder run does.
-    const mainPy = readFileSync(resolve(__dirname, '../src/engine/__main__.py'), 'utf8');
-    const registered = new Set(
-      [...mainPy.matchAll(/server\.register\("(\w+)", \w+\)/g)].map((m) => m[1]),
-    );
+    const registered = new Set(registeredEngineMethods);
     expect(registered.size).toBeGreaterThan(100);
     for (const def of STEP_CATALOG) {
       const method = engineMethodFor(def.op);

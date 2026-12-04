@@ -138,7 +138,9 @@ def test_installed_inventory_seed_config_preserves_shell_staging(shell, tmp_path
     tauri.mkdir()
     (tauri / "tauri.conf.json").write_text(json.dumps({
         "version": "2026.1129.176",
-        "build": {"beforeBundleCommand": "npm run build:shell-menu"},
+        "build": {
+            "beforeBundleCommand": "npm run build:shell-menu && npm run check:build-flavor -- production"
+        },
         "bundle": {"resources": {"example-dir": "engine"}},
     }), encoding="utf-8")
     result = subprocess.run(
@@ -155,7 +157,8 @@ def test_installed_inventory_seed_config_preserves_shell_staging(shell, tmp_path
         f"target/installed-update/{signed_name}.sig": "payload-files.txt.sig",
     }
     assert overlay["build"]["beforeBundleCommand"] == (
-        "npm run build:shell-menu && powershell -NoProfile -ExecutionPolicy Bypass "
+        "npm run build:shell-menu && npm run check:build-flavor -- production && powershell "
+        "-NoProfile -ExecutionPolicy Bypass "
         "-File scripts/build-portable-zip.ps1 -StageInstalledInventory"
     )
     assert (overlay_dir / signed_name).read_bytes() == b""

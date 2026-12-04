@@ -88,7 +88,11 @@ if ($WriteInstalledUpdateConfig -or $StageInstalledInventory) {
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
     if ($WriteInstalledUpdateConfig) {
         $beforeBundle = $config.build.beforeBundleCommand
-        if ($beforeBundle -cne 'npm run build:shell-menu') {
+        $allowedBeforeBundle = @(
+            'npm run build:shell-menu',
+            'npm run build:shell-menu && npm run check:build-flavor -- production'
+        )
+        if ($beforeBundle -cnotin $allowedBeforeBundle) {
             throw 'review installed inventory staging after the Tauri beforeBundleCommand change'
         }
         foreach ($file in @($signedInventory, "$signedInventory.sig")) {

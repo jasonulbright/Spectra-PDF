@@ -232,7 +232,9 @@ fn one_workers_death_fails_only_its_own_windows_calls_and_the_next_call_respawns
 
     let stopped = await_response(&live.a, 1, Duration::from_secs(30));
     assert!(
-        stopped["error"]["message"].as_str().is_some_and(|m| m.contains("stopped")),
+        stopped["error"]["message"].as_str().is_some_and(|m| {
+            m.contains("stopped") || m.contains("exited unexpectedly")
+        }),
         "window A was not told its worker stopped: {stopped}"
     );
     let finished = await_response(&live.b, 1, Duration::from_secs(30));

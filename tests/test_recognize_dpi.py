@@ -7,6 +7,7 @@ Ghostscript or tesseract: only the page's structure is read.
 """
 
 import inspect
+import sys
 from decimal import Decimal
 
 import pikepdf
@@ -105,6 +106,11 @@ _UPRIGHT_96 = b"q 900 0 0 675 0 0 cm /Im0 Do Q"
 
 
 class TestPictureOnlyPages:
+    def test_picture_dpi_check_does_not_import_numpy_backed_mrc(self, monkeypatch, tmp_path):
+        monkeypatch.setitem(sys.modules, "engine.mrc", None)
+        path = _placed_pdf(tmp_path / "a.pdf", _UPRIGHT_96)
+        assert _ocr_dpi_for_page(path, 1) == OCR_MIN_DPI
+
     def test_a_screenshot_at_96_dpi_is_read_at_the_150_floor(self, tmp_path):
         # 96 x 1.5 = 144, below the floor: 1.56x the source pixels, not 3.1x.
         assert _ocr_dpi_for_page(_picture_pdf(tmp_path / "a.pdf", 96), 1) == OCR_MIN_DPI

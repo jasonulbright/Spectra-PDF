@@ -1304,13 +1304,40 @@ def ink_statistics(plate_files, limit_pct: float = 300.0) -> dict:
     cannot serve, because it reports 200 % on a page whose true maximum is
     340 %.
     """
-    import numpy as np
+    from array import array
+    from PIL import Image
 
-    layers = _load_ink_layers(plate_files)
-    if not layers:
+    paths = list(plate_files)
+    if not paths:
         return {"max_tac": 0.0, "over_pixels": 0, "total_pixels": 0, "over_fraction": 0.0}
-    total = np.sum(np.stack(layers), axis=0) * 100.0
-    return _statistics_of(total, limit_pct)
+
+    total = None
+    size = None
+    for path in paths:
+        with Image.open(path) as im:
+            gray = im.convert("L")
+            if size is None:
+                size = gray.size
+                total = array("H", (255 - value for value in gray.tobytes()))
+                continue
+            if gray.size != size:
+                raise ValueError("ink plates must have identical dimensions")
+            for index, value in enumerate(gray.tobytes()):
+                total[index] += 255 - value
+
+    assert total is not None
+    total_pixels = len(total)
+    if total_pixels == 0:
+        return {"max_tac": 0.0, "over_pixels": 0, "total_pixels": 0, "over_fraction": 0.0}
+    scale = 100.0 / 255.0
+    maximum = max(total)
+    over_pixels = sum(1 for value in total if value * scale > float(limit_pct))
+    return {
+        "max_tac": float(maximum * scale),
+        "over_pixels": over_pixels,
+        "total_pixels": total_pixels,
+        "over_fraction": over_pixels / float(total_pixels),
+    }
 
 
 def _statistics_of(total, limit_pct: float) -> dict:

@@ -6,6 +6,7 @@ so an `isdir` check would pass on a box with no Ghostscript at all.
 """
 
 import os
+import builtins
 from pathlib import Path
 
 import pytest
@@ -68,6 +69,31 @@ def _plate(result, name):
     match = next(p for p in result["plates"] if p["name"] == name)
     with Image.open(match["file"]) as im:
         return (255.0 - np.asarray(im.convert("L")).astype(np.float32)) / 255.0
+
+
+def test_ink_statistics_does_not_import_numpy(tmp_path, monkeypatch):
+    plate_bytes = bytes([0, 255, 0, 128])
+    plates = []
+    for index in range(2):
+        path = tmp_path / f"plate-{index}.tif"
+        Image.frombytes("L", (2, 2), plate_bytes).save(path)
+        plates.append(path)
+
+    original_import = builtins.__import__
+
+    def reject_numpy(name, *args, **kwargs):
+        if name == "numpy":
+            raise AssertionError("ink coverage must not import NumPy")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", reject_numpy)
+    report = ink_statistics(plates, limit_pct=100)
+    assert report == {
+        "max_tac": 200.0,
+        "over_pixels": 2,
+        "total_pixels": 4,
+        "over_fraction": 0.5,
+    }
 
 
 class TestInkInventory:

@@ -81,6 +81,21 @@ describe('a slow earlier probe', () => {
     expect(gsCapability().available).toBe(true);
     expect(gsCapability().path).toBe(ready.path);
   });
+
+  it('does not overwrite a pinned answer when an earlier probe settles', async () => {
+    let finishProbe: (v: typeof ready) => void = () => {};
+    probe.mockReturnValue(new Promise((resolve) => (finishProbe = resolve)));
+
+    const slow = ensureGsCapability();
+    pinGsCapability(absent);
+    expect(gsCapability().available).toBe(false);
+    expect(gsCapability().reason).toBe(GS_NOT_CONFIGURED);
+
+    finishProbe(ready);
+    await slow;
+    expect(gsCapability().available).toBe(false);
+    expect(gsCapability().reason).toBe(GS_NOT_CONFIGURED);
+  });
 });
 
 describe('the session answer', () => {

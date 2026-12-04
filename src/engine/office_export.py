@@ -264,12 +264,39 @@ def _export_libreoffice(key, target, input_path, output_path, soffice_path) -> d
     try:
         if target.bridged:
             # PDF -> HTML (carries the real text) -> the Writer format.
-            html = run_convert(soffice_path, "html", input_path, work, ".html")
-            produced = run_convert(soffice_path, target.convert_to, html, work, target.ext)
+            # On Windows the bundled 26.2.5 build can identify a PDF by its
+            # extension yet fail content-based import with "source file could
+            # not be loaded". Selecting LO's registered Draw PDF filter
+            # explicitly makes the intended document model deterministic.
+            try:
+                html = run_convert(
+                    soffice_path,
+                    "html",
+                    input_path,
+                    work,
+                    ".html",
+                    infilter="draw_pdf_import",
+                )
+            except RuntimeError as exc:
+                raise RuntimeError(f"PDF-to-HTML import failed: {exc}") from exc
+            try:
+                produced = run_convert(
+                    soffice_path, target.convert_to, html, work, target.ext
+                )
+            except RuntimeError as exc:
+                raise RuntimeError(f"HTML-to-{key.upper()} export failed: {exc}") from exc
         else:
-            produced = run_convert(
-                soffice_path, target.convert_to, input_path, work, target.ext
-            )
+            try:
+                produced = run_convert(
+                    soffice_path,
+                    target.convert_to,
+                    input_path,
+                    work,
+                    target.ext,
+                    infilter="draw_pdf_import",
+                )
+            except RuntimeError as exc:
+                raise RuntimeError(f"PDF-to-{key.upper()} export failed: {exc}") from exc
         _verify_produced(key, produced)
 
         output_path.parent.mkdir(parents=True, exist_ok=True)

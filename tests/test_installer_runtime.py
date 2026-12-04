@@ -71,7 +71,8 @@ def test_setup_and_uninstall_hold_the_system_update_maintenance_lease():
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="NSIS lease probe runs on Windows")
-def test_compiled_maintenance_lease_resolves_programdata_and_blocks_an_active_worker(tmp_path):
+@pytest.mark.parametrize("machine_dir", ["Spectra PDF Update", "Spectra PDF Update Trial"])
+def test_compiled_maintenance_lease_resolves_programdata_and_blocks_an_active_worker(tmp_path, machine_dir):
     local = pathlib.Path(os.environ.get("LOCALAPPDATA", ""))
     makensis = next(
         (
@@ -100,6 +101,7 @@ def test_compiled_maintenance_lease_resolves_programdata_and_blocks_an_active_wo
             f'OutFile "{exe}"',
             "!include LogicLib.nsh",
             "!include FileFunc.nsh",
+            f'!define SPECTRA_MACHINE_DIR "{machine_dir}"',
             "Var SpectraMaintenanceHandle",
             "Var SpectraMaintenancePath",
             _macro("SPECTRA_ACQUIRE_MAINTENANCE"),
@@ -115,7 +117,7 @@ def test_compiled_maintenance_lease_resolves_programdata_and_blocks_an_active_wo
     assert build.returncode == 0, build.stdout + build.stderr
 
     program_data = tmp_path / "ProgramData"
-    system_dir = program_data / "Spectra PDF Update" / "system"
+    system_dir = program_data / machine_dir / "system"
     system_dir.mkdir(parents=True)
     lock = system_dir / "maintenance.lock"
     env = os.environ.copy()
@@ -124,6 +126,9 @@ def test_compiled_maintenance_lease_resolves_programdata_and_blocks_an_active_wo
     allowed = subprocess.run([str(exe)], env=env, check=False)
     assert allowed.returncode == 0
     assert lock.is_file()
+    production_lock = program_data / "Spectra PDF Update" / "system" / "maintenance.lock"
+    if machine_dir == "Spectra PDF Update Trial":
+        assert not production_lock.exists()
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,

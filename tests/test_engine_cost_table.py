@@ -79,6 +79,7 @@ CLASSES = frozenset({
 #: Every registered engine method, in `METHOD_CLASSES` order.
 COST = {
     "ping": "K",
+    "verify_pdf_engine": "K",
     "merge": "LF+WF",
     "split": "WF",
     "split_plan": "WF",
@@ -619,12 +620,14 @@ EMBEDDED_FILES = _Walk(
 
 def _registered() -> dict:
     """``method -> (module, FunctionDef)`` of every registered handler."""
-    out = {}
-    for node in ast.walk(_tree("__main__")):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "register":
-            target = _resolve("__main__", node.args[1].id)
-            assert target is not None, f"unresolved handler of {node.args[0].value}"
-            out[node.args[0].value] = target
+    from engine.rpc_methods import HANDLER_MODULES
+
+    out = {"ping": _resolve("__main__", "ping")}
+    for module, methods in HANDLER_MODULES.items():
+        for method, name in methods.items():
+            target = _resolve(module.removeprefix("engine."), name)
+            assert target is not None, f"unresolved handler of {method}"
+            out[method] = target
     return out
 
 
