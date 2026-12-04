@@ -30,12 +30,28 @@ use super::source::Artifact;
 use super::verify;
 use super::version::Version;
 
+#[cfg(not(feature = "update-test-source"))]
 pub const TASK_PARENT: &str = "\\Spectra PDF";
+#[cfg(not(feature = "update-test-source"))]
 pub const TASK_FOLDER: &str = "\\Spectra PDF\\System";
+#[cfg(not(feature = "update-test-source"))]
 pub const TASK_PATH: &str = "\\Spectra PDF\\System\\Update";
+#[cfg(feature = "update-test-source")]
+pub const TASK_PARENT: &str = "\\Spectra PDF Update Trial";
+#[cfg(feature = "update-test-source")]
+pub const TASK_FOLDER: &str = "\\Spectra PDF Update Trial\\System";
+#[cfg(feature = "update-test-source")]
+pub const TASK_PATH: &str = "\\Spectra PDF Update Trial\\System\\Update";
 pub const STAGE2_EXE: &str = "spectrapdf-update.exe";
 pub const WAITER_EXE: &str = "spectrapdf-update-waiter.exe";
+#[cfg(not(feature = "update-test-source"))]
 pub const MACHINE_DIR: &str = "Spectra PDF Update";
+#[cfg(feature = "update-test-source")]
+pub const MACHINE_DIR: &str = "Spectra PDF Update Trial";
+#[cfg(not(feature = "update-test-source"))]
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF";
+#[cfg(feature = "update-test-source")]
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF Update Trial";
 pub const MAIN_EXE: &str = "spectrapdf.exe";
 const FIRST_STAGED_INSTALLED_UPDATE: &str = "2026.1129.176";
 const MAX_PREPARE_DIAGNOSTIC_CHARS: usize = 512;
@@ -2692,7 +2708,7 @@ fn update_uninstall_display_version(version: &str) -> Result<(), String> {
     };
 
     let key_name: Vec<u16> = std::ffi::OsStr::new(
-        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF",
+        UNINSTALL_KEY,
     ).encode_wide().chain(Some(0)).collect();
     let value_name: Vec<u16> = "DisplayVersion".encode_utf16().chain(Some(0)).collect();
     let value: Vec<u16> = version.encode_utf16().chain(Some(0)).collect();
@@ -2747,7 +2763,7 @@ fn update_uninstall_estimated_size(size_kib: u32) -> Result<(), String> {
     };
 
     let key_name: Vec<u16> = std::ffi::OsStr::new(
-        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF",
+        UNINSTALL_KEY,
     ).encode_wide().chain(Some(0)).collect();
     let value_name: Vec<u16> = "EstimatedSize".encode_utf16().chain(Some(0)).collect();
     let bytes = size_kib.to_le_bytes();
@@ -3709,6 +3725,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_source_uses_an_isolated_system_task_and_machine_data_root() {
+        #[cfg(feature = "update-test-source")]
+        {
+            assert_eq!(TASK_PARENT, "\\Spectra PDF Update Trial");
+            assert_eq!(TASK_FOLDER, "\\Spectra PDF Update Trial\\System");
+            assert_eq!(TASK_PATH, "\\Spectra PDF Update Trial\\System\\Update");
+            assert_eq!(MACHINE_DIR, "Spectra PDF Update Trial");
+            assert_eq!(
+                UNINSTALL_KEY,
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF Update Trial"
+            );
+        }
+        #[cfg(not(feature = "update-test-source"))]
+        {
+            assert_eq!(TASK_PARENT, "\\Spectra PDF");
+            assert_eq!(TASK_FOLDER, "\\Spectra PDF\\System");
+            assert_eq!(TASK_PATH, "\\Spectra PDF\\System\\Update");
+            assert_eq!(MACHINE_DIR, "Spectra PDF Update");
+            assert_eq!(
+                UNINSTALL_KEY,
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spectra PDF"
+            );
+        }
+    }
+
+    #[test]
     fn update_apply_request_is_bound_to_its_user_and_session() {
         let expected = RequesterIdentity { sid: "S-1-5-21-1".into(), session_id: 3 };
         assert!(requester_identity_matches(&expected, &RequesterIdentity { sid: "s-1-5-21-1".into(), session_id: 3 }));
@@ -4223,7 +4265,10 @@ mod tests {
     #[test]
     fn the_system_installer_gets_a_private_temp_folder() {
         let layout = MachineLayout::under(Path::new(r"C:\ProgramData"));
-        assert_eq!(layout.installer_temp, Path::new(r"C:\ProgramData\Spectra PDF Update\temp"));
+        assert_eq!(
+            layout.installer_temp,
+            Path::new(r"C:\ProgramData").join(MACHINE_DIR).join("temp")
+        );
         let env = installer_environment(&layout.installer_temp);
         assert_eq!(env[0], ("TEMP", layout.installer_temp.clone()));
         assert_eq!(env[1], ("TMP", layout.installer_temp.clone()));

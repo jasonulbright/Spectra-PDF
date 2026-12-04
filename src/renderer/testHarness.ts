@@ -2564,8 +2564,7 @@ export interface TestHarnessDeps {
   refreshActiveBuffer: () => void;
 }
 
-export const TEST_HARNESS_ENABLED =
-  (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_E2E === '1';
+export const TEST_HARNESS_ENABLED = import.meta.env.VITE_E2E === '1';
 
 declare global {
   interface Window {

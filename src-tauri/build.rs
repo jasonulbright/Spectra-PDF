@@ -20,6 +20,96 @@ const ENGINE_SOURCE: &str = "../src/engine";
 const ENGINE_STAGING: &str = "engine-payload";
 const MANIFEST: &str = "../src/engine/PAYLOAD-MANIFEST.tsv";
 const MANIFEST_HEADER: &str = "path\tsize\tsha256";
+const PRODUCTION_IDENTIFIER: &str = "com.spectrapdf.app";
+const UPDATE_TRIAL_IDENTIFIER: &str = "com.spectrapdf.update-trial";
+const PRODUCTION_PRODUCT_NAME: &str = "Spectra PDF";
+const UPDATE_TRIAL_PRODUCT_NAME: &str = "Spectra PDF Update Trial";
+
+fn validate_update_trial_build() {
+    println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
+    let test_source_feature = env::var_os("CARGO_FEATURE_UPDATE_TEST_SOURCE").is_some();
+    let config = env::var("TAURI_CONFIG").ok().map(|raw| {
+        serde_json::from_str::<serde_json::Value>(&raw).expect("TAURI_CONFIG must be valid JSON")
+    });
+    let config = config.as_ref();
+    let removed_product_name = config
+        .and_then(|value| value.as_object())
+        .is_some_and(|object| {
+            object
+                .get("productName")
+                .is_some_and(serde_json::Value::is_null)
+        });
+    let removed_identifier = config
+        .and_then(|value| value.as_object())
+        .is_some_and(|object| {
+            object
+                .get("identifier")
+                .is_some_and(serde_json::Value::is_null)
+        });
+    let removed_installer_hooks = config.is_some_and(|value| {
+        value
+            .pointer("/bundle")
+            .is_some_and(serde_json::Value::is_null)
+            || value
+                .pointer("/bundle/windows")
+                .is_some_and(serde_json::Value::is_null)
+            || value
+                .pointer("/bundle/windows/nsis")
+                .is_some_and(serde_json::Value::is_null)
+            || value
+                .pointer("/bundle/windows/nsis")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|object| {
+                    object
+                        .get("installerHooks")
+                        .is_some_and(serde_json::Value::is_null)
+                })
+    });
+    let main_binary_name = config.and_then(|value| value.pointer("/mainBinaryName"));
+    let valid_binary_name = match main_binary_name {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(name)) => name == "spectrapdf",
+        Some(_) => false,
+    };
+    let identifier = config
+        .and_then(|value| value.get("identifier"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(PRODUCTION_IDENTIFIER);
+    let product_name = config
+        .and_then(|value| value.get("productName"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(PRODUCTION_PRODUCT_NAME);
+    let installer_hooks = config
+        .and_then(|value| value.get("bundle"))
+        .and_then(|value| value.get("windows"))
+        .and_then(|value| value.get("nsis"))
+        .and_then(|value| value.get("installerHooks"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("nsis-hooks.nsh");
+    let trial_config = identifier == UPDATE_TRIAL_IDENTIFIER
+        && product_name == UPDATE_TRIAL_PRODUCT_NAME
+        && Path::new(installer_hooks)
+            .file_name()
+            .is_some_and(|name| name == "nsis-hooks-update-trial.nsh")
+        && !removed_identifier
+        && !removed_product_name
+        && !removed_installer_hooks
+        && valid_binary_name;
+    let production_config = identifier == PRODUCTION_IDENTIFIER
+        && product_name == PRODUCTION_PRODUCT_NAME
+        && Path::new(installer_hooks)
+            .file_name()
+            .is_some_and(|name| name == "nsis-hooks.nsh")
+        && !removed_identifier
+        && !removed_product_name
+        && !removed_installer_hooks
+        && valid_binary_name;
+    if !(test_source_feature && trial_config) && !(!test_source_feature && production_config) {
+        panic!(
+            "Tauri identity, installer hooks, and update-test-source must select the same build mode (feature={test_source_feature}, identifier={identifier}, productName={product_name}, installerHooks={installer_hooks})"
+        );
+    }
+}
 
 struct Row {
     path: String,
@@ -378,6 +468,7 @@ fn manifest_test_binaries() {
 }
 
 fn main() {
+    validate_update_trial_build();
     let rows = stage_engine_payload();
     tauri_build::build();
     verify_copied_resources(&rows);

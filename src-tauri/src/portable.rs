@@ -102,7 +102,10 @@ pub const WEBVIEW_DATA_DIR: &str = "webview2";
 pub const WEBVIEW_DATA_DIR: &str = "webview";
 
 /// The bundle identifier: the folder name every per-user root is keyed by.
+#[cfg(not(feature = "update-test-source"))]
 pub const APP_IDENTIFIER: &str = "com.spectrapdf.app";
+#[cfg(feature = "update-test-source")]
+pub const APP_IDENTIFIER: &str = "com.spectrapdf.update-trial";
 
 /// Set by the AppImage runtime to the image file's absolute path.
 pub const APPIMAGE_ENV: &str = "APPIMAGE";

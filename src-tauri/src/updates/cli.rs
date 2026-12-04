@@ -392,7 +392,7 @@ fn recover_installed_swap_at_start(
 #[cfg(windows)]
 fn start_installed_recovery(root: &Path, argv: &[String], relaunch: bool) -> Result<(), String> {
     let base = std::env::var_os("LOCALAPPDATA").ok_or("Cannot find the installed update recovery folder")?;
-    let dir = PathBuf::from(base).join("com.spectrapdf.app").join("updates").join("waiter")
+    let dir = PathBuf::from(base).join(crate::portable::APP_IDENTIFIER).join("updates").join("waiter")
         .join(format!("recover-{}", system::new_run_id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let recovery = dir.join(system::WAITER_EXE);

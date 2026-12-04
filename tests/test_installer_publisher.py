@@ -29,8 +29,11 @@ def _hooks() -> str:
     return HOOKS.read_text(encoding="utf-8")
 
 
-def _define(name: str) -> str:
-    match = re.search(rf'^!define {name} "([^"]*)"', _hooks(), re.M)
+def _define(name: str, trial: bool = False) -> str:
+    hooks = _hooks()
+    trial_block = hooks.split("!ifdef SPECTRA_UPDATE_TRIAL", 1)[1]
+    selected = trial_block.split("!else", 1)[0] if trial else trial_block.split("!else", 1)[1].split("!endif", 1)[0]
+    match = re.search(rf'^!define {name} "([^"]*)"', selected, re.M)
     assert match, name
     return match.group(1)
 
@@ -60,6 +63,26 @@ def test_hook_product_key_matches_the_configured_publisher() -> None:
     assert _define("SPECTRA_PRODUCT_KEY") == expected
     legacy_manufacturer = conf["identifier"].split(".")[1]
     assert _define("SPECTRA_LEGACY_MANU_KEY") == BS.join(["Software", legacy_manufacturer])
+
+
+def test_update_trial_hook_uses_isolated_machine_registration() -> None:
+    assert "npm run check:build-flavor -- production" in _conf()["build"]["beforeBundleCommand"]
+    assert _define("SPECTRA_PRODUCT_KEY", trial=True) == BS.join(
+        ["Software", PUBLISHER, "Spectra PDF Update Trial"]
+    )
+    assert _define("SPECTRA_POLICY_KEY", trial=True) == r"SOFTWARE\Spectra PDF Update Trial"
+    assert _define("SPECTRA_MACHINE_DIR", trial=True) == "Spectra PDF Update Trial"
+    wrapper = (ROOT / "src-tauri" / "nsis-hooks-update-trial.nsh").read_text(encoding="utf-8")
+    assert '!define SPECTRA_UPDATE_TRIAL' in wrapper
+    assert '!include "${__FILEDIR__}\\nsis-hooks.nsh"' in wrapper
+    config = json.loads(
+        (ROOT / "src-tauri" / "tauri.update-trial.conf.json").read_text(encoding="utf-8")
+    )
+    assert config["productName"] == "Spectra PDF Update Trial"
+    assert config["identifier"] == "com.spectrapdf.update-trial"
+    assert config["build"]["features"] == ["update-test-source"]
+    assert "npm run check:build-flavor -- update-trial" in config["build"]["beforeBundleCommand"]
+    assert config["bundle"]["windows"]["nsis"]["installerHooks"] == "nsis-hooks-update-trial.nsh"
 
 
 def test_adoption_runs_when_the_installer_resolves_the_target() -> None:
@@ -124,7 +147,7 @@ def _makensis() -> Path:
 
 def _macros(hive: str) -> str:
     hooks = _hooks()
-    start = hooks.index("!define SPECTRA_PRODUCT_KEY")
+    start = hooks.index("!ifdef SPECTRA_UPDATE_TRIAL")
     end = hooks.index("; ── /? switch dialog")
     return hooks[start:end].replace('"Software' + BS, '"' + hive + BS)
 

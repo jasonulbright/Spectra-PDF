@@ -1601,6 +1601,13 @@ pub async fn get_window_backdrop(
 
 // ── Platform capabilities ────────────────────────────────────────────────
 
+#[cfg(not(feature = "update-test-source"))]
+#[cfg_attr(not(windows), allow(dead_code))]
+const MACHINE_POLICY_KEY: &str = "SOFTWARE\\Spectra PDF";
+#[cfg(feature = "update-test-source")]
+#[cfg_attr(not(windows), allow(dead_code))]
+const MACHINE_POLICY_KEY: &str = "SOFTWARE\\Spectra PDF Update Trial";
+
 /// One flag per platform-bound feature. The renderer reads this once at boot;
 /// a feature whose flag is false has no UI entry at all.
 #[derive(serde::Serialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -1633,9 +1640,9 @@ impl PlatformCapabilities {
     pub const fn current() -> Self {
         Self {
             system_printing: true,
-            virtual_printer: true,
+            virtual_printer: !cfg!(feature = "update-test-source"),
             scanning: true,
-            scheduled_actions: true,
+            scheduled_actions: !cfg!(feature = "update-test-source"),
             store_certificates: true,
             send_by_email: true,
             web_capture: true,
@@ -1648,7 +1655,7 @@ impl PlatformCapabilities {
             console_attach: true,
             start_with_system: true,
             hidden_animation_frames: true,
-            explorer_menu: true,
+            explorer_menu: !cfg!(feature = "update-test-source"),
             os: "windows",
         }
     }
@@ -2722,7 +2729,7 @@ pub(crate) fn machine_policy_set(name: &str) -> bool {
     use winreg::RegKey;
 
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    match hklm.open_subkey("SOFTWARE\\Spectra PDF") {
+    match hklm.open_subkey(MACHINE_POLICY_KEY) {
         Ok(key) => {
             let value: Result<u32, _> = key.get_value(name);
             value.unwrap_or(0) == 1
@@ -2772,7 +2779,11 @@ pub async fn free_output_path(path: String) -> Result<String, String> {
 #[cfg_attr(not(windows), allow(dead_code))]
 const STARTUP_REG_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 #[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(not(feature = "update-test-source"))]
 const STARTUP_REG_VALUE: &str = "SpectraPDF";
+#[cfg(feature = "update-test-source")]
+#[cfg_attr(not(windows), allow(dead_code))]
+const STARTUP_REG_VALUE: &str = "SpectraPDFUpdateTrial";
 
 /// What a launch must do to the Run value it found there.
 ///
@@ -3008,6 +3019,29 @@ fn write_startup_entry(enabled: bool, start_minimized: bool) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     #[test]
+    fn update_test_source_uses_isolated_machine_policy_and_startup_entries() {
+        #[cfg(feature = "update-test-source")]
+        {
+            assert_eq!(super::MACHINE_POLICY_KEY, "SOFTWARE\\Spectra PDF Update Trial");
+            assert_eq!(super::STARTUP_REG_VALUE, "SpectraPDFUpdateTrial");
+            assert_eq!(crate::portable::APP_IDENTIFIER, "com.spectrapdf.update-trial");
+            #[cfg(windows)]
+            {
+                let caps = super::PlatformCapabilities::current();
+                assert!(!caps.virtual_printer);
+                assert!(!caps.explorer_menu);
+                assert!(!caps.scheduled_actions);
+            }
+        }
+        #[cfg(not(feature = "update-test-source"))]
+        {
+            assert_eq!(super::MACHINE_POLICY_KEY, "SOFTWARE\\Spectra PDF");
+            assert_eq!(super::STARTUP_REG_VALUE, "SpectraPDF");
+            assert_eq!(crate::portable::APP_IDENTIFIER, "com.spectrapdf.app");
+        }
+    }
+
+    #[test]
     fn a_taken_output_name_gets_the_first_free_number() {
         let dir = tempfile::tempdir().unwrap();
         let wanted = dir.path().join("x.pdf");
@@ -3038,8 +3072,13 @@ mod tests {
         got.sort_unstable();
         assert_eq!(got, expected);
         let flags = map.iter().filter(|(key, _)| key.as_str() != "os");
-        #[cfg(windows)]
+        #[cfg(all(windows, not(feature = "update-test-source")))]
         assert!(flags.clone().all(|(_, v)| v == &serde_json::Value::Bool(true)));
+        #[cfg(all(windows, feature = "update-test-source"))]
+        {
+            let caps = super::PlatformCapabilities::current();
+            assert!(!caps.virtual_printer && !caps.explorer_menu && !caps.scheduled_actions);
+        }
         assert!(flags.into_iter().all(|(_, v)| v.is_boolean()));
         #[cfg(windows)]
         assert_eq!(map["os"], "windows");

@@ -19,10 +19,21 @@
 ; upgrade reads an empty directory: the previous uninstaller receives `_?=`
 ; with no path, and a /D= location is lost, which leaves a second copy on disk.
 ; SPECTRA_PRODUCT_KEY must equal Software\<bundle.publisher>\<productName>.
+!ifdef SPECTRA_UPDATE_TRIAL
+!define SPECTRA_PRODUCT_KEY "Software\Jason Ulbright\Spectra PDF Update Trial"
+!define SPECTRA_PUBLISHER_KEY "Software\Jason Ulbright"
+!define SPECTRA_LEGACY_MANU_KEY "Software\spectrapdf-update-trial"
+!define SPECTRA_LEGACY_PRODUCT_KEY "${SPECTRA_LEGACY_MANU_KEY}\Spectra PDF Update Trial"
+!define SPECTRA_POLICY_KEY "SOFTWARE\Spectra PDF Update Trial"
+!define SPECTRA_MACHINE_DIR "Spectra PDF Update Trial"
+!else
 !define SPECTRA_PRODUCT_KEY "Software\Jason Ulbright\Spectra PDF"
 !define SPECTRA_PUBLISHER_KEY "Software\Jason Ulbright"
 !define SPECTRA_LEGACY_MANU_KEY "Software\spectrapdf"
 !define SPECTRA_LEGACY_PRODUCT_KEY "${SPECTRA_LEGACY_MANU_KEY}\Spectra PDF"
+!define SPECTRA_POLICY_KEY "SOFTWARE\Spectra PDF"
+!define SPECTRA_MACHINE_DIR "Spectra PDF Update"
+!endif
 
 !macro SPECTRA_ADOPT_LEGACY_INSTALL_DIR
   ReadRegStr $R8 SHCTX "${SPECTRA_PRODUCT_KEY}" ""
@@ -66,7 +77,6 @@
 ; replacement). An uninstaller that predates the replacement signal deletes
 ; the policy key, so the values are read before that uninstaller runs and
 ; written back after the install when they are gone.
-!define SPECTRA_POLICY_KEY "SOFTWARE\Spectra PDF"
 Var SpectraPolicyAutoUpdate
 Var SpectraPolicyFieldScripts
 Var SpectraPolicyExplorerMenu
@@ -92,7 +102,7 @@ Var SpectraMaintenancePath
       Abort
     ${EndIf}
   ${EndIf}
-  StrCpy $SpectraMaintenancePath "$SpectraMaintenancePath\Spectra PDF Update\system"
+  StrCpy $SpectraMaintenancePath "$SpectraMaintenancePath\${SPECTRA_MACHINE_DIR}\system"
   ${If} ${FileExists} "$SpectraMaintenancePath"
     System::Call 'kernel32::CreateFileW(w "$SpectraMaintenancePath\maintenance.lock", i 0xC0000000, i 0, p 0, i 4, i 0x00200080, p 0) p.r0'
     ${If} $0 == -1
@@ -365,10 +375,12 @@ Var SpectraMaintenancePath
 ; under the product key's path. Those 32-bit parents go only when they hold
 ; nothing else; the installer's own keys are in the 64-bit view.
 !macro SPECTRA_DROP_EMPTY_MARKER_PARENTS
+  !ifndef SPECTRA_UPDATE_TRIAL
   SetRegView 32
   DeleteRegKey /ifnosubkeys /ifnovalues HKLM "${SPECTRA_PRODUCT_KEY}"
   DeleteRegKey /ifnosubkeys /ifnovalues HKLM "${SPECTRA_PUBLISHER_KEY}"
   SetRegView lastused
+  !endif
 !macroend
 
 ; ── Version replacement ─────────────────────────────────────────────────
@@ -499,8 +511,10 @@ FunctionEnd
 
 !macro SPECTRA_PREPARE_INSTALL_PAYLOAD
   !insertmacro SPECTRA_REMOVE_OLD_RUNTIME
+  !ifndef SPECTRA_UPDATE_TRIAL
   !insertmacro SPECTRA_RETIRE_SHELL_DLL "x64"
   !insertmacro SPECTRA_RETIRE_SHELL_DLL "arm64"
+  !endif
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
@@ -593,6 +607,7 @@ FunctionEnd
   ; retry left by a staged update so it cannot overwrite this install's value.
   Delete "$SpectraMaintenancePath\..\results\estimated-size-retry.json"
 
+  !ifndef SPECTRA_UPDATE_TRIAL
   ; Context menu: "Open with Spectra PDF"
   WriteRegStr HKCR "SystemFileAssociations\.pdf\shell\SpectraPDF.Open" "" "Open with Spectra PDF"
   WriteRegStr HKCR "SystemFileAssociations\.pdf\shell\SpectraPDF.Open" "Icon" "$INSTDIR\spectrapdf.exe,0"
@@ -618,10 +633,13 @@ FunctionEnd
   ${IfNot} ${Silent}
     nsis_tauri_utils::RunAsUser "$INSTDIR\spectrapdf.exe" "shell-menu register-user"
   ${EndIf}
+  !endif
 
   ; Every install, updates included: an update is what moves a machine off
   ; the loopback queue.
+  !ifndef SPECTRA_UPDATE_TRIAL
   !insertmacro SPECTRA_VIRTUAL_PRINTER "retire-legacy"
+  !endif
 
   ; The SYSTEM task that installs verified updates, on every install so the
   ; task names this copy's executable. Exit 3: another account can change the
@@ -659,9 +677,11 @@ FunctionEnd
   !insertmacro SPECTRA_ACQUIRE_MAINTENANCE
   !insertmacro SPECTRA_REQUIRE_APP_CLOSED "uninstall" "spectrapdf.exe"
 
+  !ifndef SPECTRA_UPDATE_TRIAL
   ; Remove context menu entries
   DeleteRegKey HKCR "SystemFileAssociations\.pdf\shell\SpectraPDF.Open"
   DeleteRegKey HKCR "SystemFileAssociations\.pdf\shell\SpectraPDF.Merge"
+  !endif
 
   ; A replacement (see Version replacement): an installer puts its copy in
   ; place of this one and keeps every account's printer and held jobs, the
@@ -672,12 +692,14 @@ FunctionEnd
   ; wrote it to WOW6432Node).
   !insertmacro SPECTRA_READ_REPLACEMENT
   ${If} $SpectraReplacing <> 1
+    !ifndef SPECTRA_UPDATE_TRIAL
     ExecWait '"$INSTDIR\spectrapdf.exe" shell-menu uninstall-machine' $R9
-    ExecWait '"$INSTDIR\spectrapdf.exe" --unregister-update-task' $R9
     !insertmacro SPECTRA_VIRTUAL_PRINTER "remove-all"
     !insertmacro SPECTRA_DROP_EMPTY_MARKER_PARENTS
     !insertmacro SPECTRA_RETIRE_SHELL_DLL "x64"
     !insertmacro SPECTRA_RETIRE_SHELL_DLL "arm64"
+    !endif
+    ExecWait '"$INSTDIR\spectrapdf.exe" --unregister-update-task' $R9
     SetRegView 64
     DeleteRegKey HKLM "${SPECTRA_POLICY_KEY}"
     SetRegView lastused
