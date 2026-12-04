@@ -105,3 +105,16 @@ def test_only_persistent_window_role_preloads_handlers():
     for role in ("health", "work", "job", "run"):
         assert not rpc_methods.should_preload_handlers(["engine", f"--spectra-role={role}"])
     assert not rpc_methods.should_preload_handlers(["engine"])
+
+
+def test_heavy_request_modules_are_preloaded_before_the_reader_by_worker_role():
+    preload = rpc_methods.modules_to_preload_before_server
+    assert preload(["engine", "--spectra-role=job"], {}) == ("engine.mrc",)
+    assert preload(["engine", "--spectra-role=work"], {}) == ("engine.mrc",)
+    assert preload(["engine", "--spectra-role=run"], {}) == ("engine.guided_actions",)
+    assert preload(["engine"], {"SPECTRAPDF_ENGINE_SURFACE": "cli"}) == (
+        "engine.mrc",
+        "engine.guided_actions",
+    )
+    assert preload(["engine", "--spectra-role=window"], {}) == ()
+    assert preload(["engine", "--spectra-role=health"], {}) == ()

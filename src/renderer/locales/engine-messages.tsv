@@ -416,12 +416,15 @@ object_inspector.pointPage	exact	object_inspector	That point is not on this page
 ocr_layer.ocrWordsApply	exact	ocr_layer	No OCR words to apply.
 office_export.conversionWroteFileCarries	pattern	office_export	the conversion wrote a {{key}} file that carries no document content
 office_export.exportTakesOption	pattern	office_export	the {{key}} export takes no {{name}} option
+office_export.htmlExportFailed	pattern	office_export	HTML-to-{{v0}} export failed: {{exc}}
 office_export.inputFileEmpty	pattern	create_pdf,office_export,soffice	the input file is empty: {{file}}
 office_export.libreofficeAvailableSofficePath	exact	office_export,soffice	LibreOffice is not available (no soffice path)
 office_export.libreofficeConversionFailedExit	pattern	soffice	LibreOffice conversion failed (exit {{v0}}): {{v1}}
 office_export.libreofficeReportedSuccessFile	pattern	soffice	LibreOffice reported success but the file it wrote is empty ({{v0}})
 office_export.libreofficeReportedSuccessWrote	pattern	soffice	LibreOffice reported success but wrote no output (stderr: {{v0}})
 office_export.outputPathSameFile	exact	office_export,soffice	output path is the same file as the input
+office_export.pdfExportFailed	pattern	office_export	PDF-to-{{v0}} export failed: {{exc}}
+office_export.pdfHtmlImportFailed	pattern	office_export	PDF-to-HTML import failed: {{exc}}
 office_export.unsupportedExportFormat	pattern	office_export	unsupported export format {{fmt}} (have {{v1}})
 optional_content.optionalContentConfigurationCannot	exact	optional_content	Optional-content configuration cannot be preserved completely.
 outline.bookmarkActionPayloadMust	pattern	outline	bookmark '{{title}}': action payload must be a dictionary

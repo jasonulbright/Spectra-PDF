@@ -727,7 +727,7 @@ jobs:
         run: |
           $installer = @(Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -File)
           if ($installer.Count -ne 1) { throw "expected one installer to audit, found $($installer.Count)" }
-          powershell -NoProfile -ExecutionPolicy Bypass -File verifier/scripts/audit-installer-native-signatures.ps1 -Installer $installer[0].FullName -PluginsOnly
+          powershell -NoProfile -ExecutionPolicy Bypass -File verifier/scripts/audit-installer-native-signatures.ps1 -Installer $installer[0].FullName -PluginsOnly -RequiredNativeMemberPatterns '^python[\\/]Lib[\\/]site-packages[\\/]pikepdf[\\/]_core\.pyd$' -RequiredMemberExpectedSubjectCommonName $env:SPECTRAPDF_SIGN_SUBJECT_CN
           if ($LASTEXITCODE -ne 0) { throw "installer native signature audit failed (exit $LASTEXITCODE)" }
         shell: pwsh
 

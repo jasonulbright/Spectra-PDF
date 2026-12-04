@@ -1,8 +1,9 @@
 """Lazy JSON-RPC handler imports for fast interactive-engine startup."""
 
+import os
+import sys
 from functools import lru_cache
 from importlib import import_module
-import sys
 
 HANDLER_MODULES = {
     'engine.merge': {
@@ -475,3 +476,21 @@ def should_preload_handlers(argv) -> bool:
     resolution remains available there without importing unrelated features.
     """
     return "--spectra-role=window" in argv
+
+
+def modules_to_preload_before_server(argv, environ=None) -> tuple[str, ...]:
+    """Load heavy, first-call modules before the JSON-RPC reader starts.
+
+    The reader thread can stall first-use imports in these workers. Keep the
+    modules out of the persistent window process so its first usable window
+    does not wait for them.
+    """
+    env = os.environ if environ is None else environ
+    role = next((arg.split("=", 1)[1] for arg in argv if arg.startswith("--spectra-role=")), "")
+    surface = env.get("SPECTRAPDF_ENGINE_SURFACE")
+    modules: list[str] = []
+    if role in {"job", "work"} or surface == "cli":
+        modules.append("engine.mrc")
+    if role == "run" or surface == "cli":
+        modules.append("engine.guided_actions")
+    return tuple(modules)

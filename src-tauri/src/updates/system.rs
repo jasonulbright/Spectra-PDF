@@ -4084,12 +4084,15 @@ mod tests {
         let callback = activation.find("app.run_on_main_thread").unwrap();
         let enable = activation.find("EnableWindow(hwnd, true)").unwrap();
         let native_focus = activation.find("SetForegroundWindow(main_hwnd)").unwrap();
-        let observed_focus = activation.find("GetForegroundWindow() == main_hwnd").unwrap();
         let durable_activation = activation.find("report_trial_input_confirmed()").unwrap();
         let release = activation.find("release_trial_input()").unwrap();
         let callback_return = activation.find("send.send(result)").unwrap();
-        assert!(callback < enable && enable < native_focus && native_focus < observed_focus);
-        assert!(observed_focus < durable_activation && durable_activation < release && release < callback_return);
+        let visible = activation.find("IsWindowVisible(main_hwnd)").unwrap();
+        let enabled = activation.find("IsWindowEnabled(main_hwnd)").unwrap();
+        assert!(callback < enable && enable < native_focus && native_focus < visible && visible < durable_activation);
+        assert!(enabled < durable_activation && durable_activation < release && release < callback_return);
+        assert!(!activation.contains("GetForegroundWindow"),
+            "foreground restrictions must not reject an otherwise visible and input-ready candidate");
     }
 
     #[cfg(windows)]

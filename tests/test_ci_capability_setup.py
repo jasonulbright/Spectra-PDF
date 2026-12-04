@@ -3103,6 +3103,10 @@ def test_native_payloads_and_nsis_plugins_are_signed_when_needed() -> None:
     paths = list(SIGNED_SET_FIXTURES)
     script = (
         f". '{ROOT / SIGNING_HELPERS}'\n"
+        # This table exercises the path allowlist. PE header recognition is
+        # covered separately with real synthetic PE headers below.
+        "function Test-PortableExecutable { param([string]$Path) "
+        "[IO.Path]::GetExtension($Path) -in @('.exe', '.dll', '.pyd') }\n"
         "foreach ($line in $input) {\n"
         "  if ($line) { Write-Output ('{0} {1}' -f (Test-SignedArtifact $line), $line) }\n"
         "}\n"
@@ -3157,10 +3161,16 @@ def test_native_resource_signing_is_local_noop_and_signature_audit_fails_closed(
     tmp_path: Path,
 ) -> None:
     """Local builds need no signing credentials; the release gate rejects unsigned payloads."""
+    import struct
+
     root = tmp_path / "resources"
     native = root / "python" / "Lib" / "site-packages" / "pikepdf" / "_core.pyd"
     native.parent.mkdir(parents=True)
-    native.write_bytes(b"unsigned test payload")
+    payload = bytearray(128)
+    payload[:2] = b"MZ"
+    struct.pack_into("<I", payload, 0x3C, 64)
+    payload[64:68] = b"PE\0\0"
+    native.write_bytes(payload)
     env = dict(os.environ)
     env.pop("GITHUB_ACTIONS", None)
     env.pop("SPECTRAPDF_SIGN", None)
@@ -3171,7 +3181,7 @@ def test_native_resource_signing_is_local_noop_and_signature_audit_fails_closed(
     )
     assert signer.returncode == 0, signer.stderr
     assert "skipped outside the release signing job" in signer.stdout
-    assert native.read_bytes() == b"unsigned test payload"
+    assert native.read_bytes() == payload
 
     audit = subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
@@ -3187,6 +3197,9 @@ def test_release_workflows_audit_the_installed_native_payload_tree() -> None:
     assert "scripts/audit-native-signatures.ps1 -Root src-tauri/target/release/bundle/portable/tree.staging" in release
     assert "scripts/audit-installer-native-signatures.ps1" in release
     assert "-PluginsOnly" in release
+    assert "-RequiredNativeMemberPatterns" in release and "_core\\.pyd" in release
+    assert r"-RequiredNativeMemberPatterns '^python[\\/]Lib[\\/]site-packages[\\/]pikepdf[\\/]_core\.pyd$'" in release
+    assert "-RequiredMemberExpectedSubjectCommonName $env:SPECTRAPDF_SIGN_SUBJECT_CN" in release
     assert release.index("Verify the portable tree against the installer's staging") < release.index(
         "Audit Authenticode signatures of shipped native components"
     )
@@ -3201,6 +3214,9 @@ def test_release_workflows_audit_the_installed_native_payload_tree() -> None:
     assert "if: steps.native-signing-regime.outputs.native == 'true'" in plugin_audit
     assert "verifier/scripts/audit-installer-native-signatures.ps1" in plugin_audit
     assert "-PluginsOnly" in plugin_audit
+    assert "-RequiredNativeMemberPatterns" in plugin_audit and "_core\\.pyd" in plugin_audit
+    assert r"-RequiredNativeMemberPatterns '^python[\\/]Lib[\\/]site-packages[\\/]pikepdf[\\/]_core\.pyd$'" in plugin_audit
+    assert "-RequiredMemberExpectedSubjectCommonName $env:SPECTRAPDF_SIGN_SUBJECT_CN" in plugin_audit
 
 
 def test_the_sign_script_refuses_a_file_outside_the_signed_set() -> None:
@@ -4270,6 +4286,7 @@ def test_libreoffice_ships_only_the_pinned_msi_and_checks_the_extraction() -> No
     text = _ps_source("bundle-libreoffice.ps1")
     assert re.search(r"Start-Process msiexec\.exe .* -Wait -PassThru", text)
     assert "$msiexec.ExitCode -ne 0" in text
+    assert 'foreach ($sub in @("share", "presets", "help"))' in text
     roots = text[text.index("$roots = "):text.index("foreach ($r in $roots)")]
     assert roots.lstrip("$roots = ").startswith("if ($UseLocalInstall)"), roots
     for path in (ROOT / ".github" / "workflows").glob("*.yml"):

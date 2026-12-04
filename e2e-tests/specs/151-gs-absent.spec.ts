@@ -65,6 +65,7 @@ describe('the Ghostscript-absent axis', () => {
   let tmp: string;
   let postscript: string;
   let image: string;
+  let promptOnLaunch = true;
 
   before(async () => {
     tmp = mkdtempSync(join(tmpdir(), 'spectra-gs-absent-'));
@@ -79,6 +80,20 @@ describe('the Ghostscript-absent axis', () => {
     writeFileSync(image, Buffer.from(PNG_1x1_BASE64, 'base64'));
 
     await waitForHarness();
+    // This spec is about the capability gates. A persisted launch offer from
+    // another spec/session is a separate modal and would cover the surfaces
+    // under test, so temporarily suppress it and restore the user's setting.
+    promptOnLaunch = await browser.execute(() => {
+      const settings = JSON.parse(localStorage.getItem('spectra-settings') ?? '{}');
+      const enabled = settings.promptGhostscriptOnLaunch !== false;
+      settings.promptGhostscriptOnLaunch = false;
+      localStorage.setItem('spectra-settings', JSON.stringify(settings));
+      return enabled;
+    }) as boolean;
+    const launchOffer = $('[data-testid="gs-missing-dialog"]');
+    if (await launchOffer.isExisting()) {
+      await $('[data-testid="gs-missing-cancel"]').click();
+    }
     await openByPaths([SAMPLE]);
     await gsForceAbsent();
   });
@@ -87,6 +102,11 @@ describe('the Ghostscript-absent axis', () => {
     // Leave the shared workspace on the machine's real answer, whatever it
     // is — a pinned session would silently disable every later spec.
     await gsRestore();
+    await browser.execute((enabled: boolean) => {
+      const settings = JSON.parse(localStorage.getItem('spectra-settings') ?? '{}');
+      settings.promptGhostscriptOnLaunch = enabled;
+      localStorage.setItem('spectra-settings', JSON.stringify(settings));
+    }, promptOnLaunch);
     rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -94,7 +114,7 @@ describe('the Ghostscript-absent axis', () => {
   // test aims at the window lands on the dialog instead. Each test therefore
   // ends on a bare window whether or not its own assertions held.
   afterEach(async () => {
-    for (const testId of ['create-pdf-close', 'prefs-close']) {
+    for (const testId of ['create-pdf-close', 'prefs-close', 'gs-missing-cancel']) {
       const button = await $(`[data-testid="${testId}"]`);
       if (await button.isExisting()) await button.click();
     }

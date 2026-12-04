@@ -50,7 +50,24 @@ def main() -> None:
 
     from engine import platform_support
     from engine.ipc import JsonRpcServer
-    from engine.rpc_methods import RPC_METHODS, lazy_handler, preload_handlers, should_preload_handlers
+    from engine.rpc_methods import (
+        RPC_METHODS,
+        lazy_handler,
+        modules_to_preload_before_server,
+        preload_handlers,
+        should_preload_handlers,
+    )
+
+    # Import heavy first-call modules before JsonRpcServer starts its stdin
+    # reader thread. Importing them on the first request can stall the
+    # handler while that reader is active. The window process keeps lazy
+    # imports to preserve its fast first response.
+    modules = modules_to_preload_before_server(sys.argv)
+    if modules:
+        from importlib import import_module
+
+        for module in modules:
+            import_module(module)
 
     platform_support.adopt_lease_channel()
     server = JsonRpcServer()

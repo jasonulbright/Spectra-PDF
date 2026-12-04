@@ -79,12 +79,20 @@ from .mrc_codecs import (
     encode_mask,
     verify_mask_stream,
 )
+from .mrc_classify import (
+    DECISION_MRC,
+    MIN_COVERAGE,
+    PLACEMENT_TOLERANCE,
+    _Candidate,
+    classify_page as _classify_page,
+    _image_refusal,
+    _placement_is_upright,
+    page_box as _page_box,
+)
 from .page_images import _walk_placements, replace_placement_with_layers
 from .redact import IDENTITY, _lookup_xobject, _resolve_resources
-from .visible_content import has_other_visible_content as _has_other_visible_content
 from .validate import validate_pdf
 from engine.pdf_save import save_pdf
-from .pdf_tree import token_text
 
 # --------------------------------------------------------------------------
 # Presets
@@ -174,10 +182,6 @@ MASK_CODEC_ALIASES = {
     "ccitt_g4": CCITT_G4,
 }
 
-#: The scan must cover this much of the page for the page to be a scan.
-MIN_COVERAGE = 0.90
-#: Placement skew/rotation tolerance, as a fraction of the placement's scale.
-PLACEMENT_TOLERANCE = 1e-3
 #: Rasterization fallback clamp, in dpi.
 MIN_RASTER_DPI, MAX_RASTER_DPI = 200, 600
 #: Sauvola's normalizer R — half of an 8-bit range, per the published form.
@@ -193,126 +197,12 @@ FLAT_INK_CHROMA_VARIANCE = 8.0
 
 # Page-level decisions. Reported, never fatal — a mixed document gets MRC on
 # its scanned pages and byte-identical output on the rest.
-DECISION_MRC = "mrc"
 DECISION_UNTOUCHED = "untouched"
 #: The page WAS a scan, its layers WERE built, and the text check
 #: rejected them — a distinct decision from "untouched" because the two mean
 #: different things to whoever reads the report: one page had nothing to
 #: separate, the other had its separation refused.
 DECISION_REVERTED = "reverted"
-
-
-@dataclass
-class _Candidate:
-    """A page that classified as a scan, with what the pass needs to act."""
-
-    page_number: int  # 1-based
-    index: int  # placement ordinal on that page
-    rect: tuple[float, float, float, float]
-    width: int
-    height: int
-    source_dpi: int
-
-
-# --------------------------------------------------------------------------
-# Classification
-# --------------------------------------------------------------------------
-def _page_box(page) -> tuple[float, float, float, float]:
-    box = page.obj.get("/CropBox", page.obj.get("/MediaBox"))
-    try:
-        x0, y0, x1, y1 = (float(v) for v in box)
-    except (TypeError, ValueError):
-        x0, y0, x1, y1 = 0.0, 0.0, 612.0, 792.0
-    return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
-
-
-def _image_refusal(xobj, *, allow_bilevel: bool = False) -> str | None:
-    """Why this image XObject cannot be separated, or None.
-
-    Scan enhancement can also use a one-bit gray scan: it lifts it to gray
-    samples before deskewing or cleaning. MRC separation still refuses a
-    bilevel image because it has no background layer to separate.
-    """
-    if xobj.get("/SMask") is not None:
-        return "the page image carries a soft mask"
-    if xobj.get("/Mask") is not None:
-        return "the page image is already masked"
-    try:
-        bpc = int(xobj.get("/BitsPerComponent", 8))
-    except (TypeError, ValueError):
-        bpc = 8
-    image_mask = bool(xobj.get("/ImageMask", False))
-    if image_mask or bpc < 8:
-        # Not a failure: a 1-bit page has no background to separate.
-        if not (allow_bilevel and not image_mask and bpc == 1):
-            return "the page image is already 1-bit"
-    cs = xobj.get("/ColorSpace")
-    if cs is not None and isinstance(cs, pikepdf.Array) and len(cs) and token_text(cs[0]) == "/Indexed":
-        return "the page image uses an indexed color space"
-    return None
-
-
-def _placement_is_upright(matrix) -> bool:
-    a, b, c, d, _e, _f = (float(v) for v in matrix)
-    scale = max(abs(a), abs(d), 1e-9)
-    return (
-        abs(b) <= PLACEMENT_TOLERANCE * scale
-        and abs(c) <= PLACEMENT_TOLERANCE * scale
-        and a > 0
-        and d > 0
-    )
-
-
-def _classify_page(
-    pdf, page, page_number: int, *, allow_bilevel: bool = False
-) -> tuple[_Candidate | None, str]:
-    """`(candidate, reason)` — a candidate, or None with the reason why not."""
-    resources = _resolve_resources(page)
-    try:
-        instructions = list(pikepdf.parse_content_stream(page))
-    except Exception:
-        return None, "the page content stream could not be read"
-    placements = _walk_placements(pdf, instructions, resources, IDENTITY, 0, None, [], False)
-    images = [p for p in placements if p.get("kind") == "xobject" and not p.get("clipped")]
-    if len(images) != 1:
-        return None, "this page is not a scanned image"
-    placement = images[0]
-    if placement.get("nested"):
-        return None, "the page image is drawn inside a form"
-    if not _placement_is_upright(placement["matrix"]):
-        return None, "the page image placement is rotated or skewed"
-
-    px0, py0, px1, py1 = _page_box(page)
-    page_area = max((px1 - px0) * (py1 - py0), 1e-6)
-    rx0, ry0, rx1, ry1 = placement["rect"]
-    if ((rx1 - rx0) * (ry1 - ry0)) / page_area < MIN_COVERAGE:
-        return None, "this page is not a scanned image"
-
-    xobj = _lookup_xobject(placement["name"], resources, None)
-    if xobj is None:
-        return None, "this page is not a scanned image"
-    refusal = _image_refusal(xobj, allow_bilevel=allow_bilevel)
-    if refusal is not None:
-        return None, refusal
-    if _has_other_visible_content(pdf, instructions, resources, None):
-        return None, "this page draws more than a scanned image"
-
-    width = int(placement["native_width"] or 0)
-    height = int(placement["native_height"] or 0)
-    if width < 2 or height < 2:
-        return None, "this page is not a scanned image"
-    dpi = int(round(width * 72.0 / max(rx1 - rx0, 1e-6)))
-    return (
-        _Candidate(
-            page_number=page_number,
-            index=int(placement["index"]),
-            rect=(rx0, ry0, rx1, ry1),
-            width=width,
-            height=height,
-            source_dpi=max(1, dpi),
-        ),
-        DECISION_MRC,
-    )
 
 
 # --------------------------------------------------------------------------

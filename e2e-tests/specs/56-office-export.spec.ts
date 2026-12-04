@@ -68,7 +68,9 @@ describe('export to Office / web formats', () => {
     this.timeout(120_000); // LibreOffice cold start + the HTML bridge
     const dest = resolve(tmp, 'out.docx');
     const r = await exportActiveAs(dest, 'docx');
-    expect(typeof r === 'string' && r.startsWith('__SPECTRA_E2E_ERROR__')).toBe(false);
+    if (typeof r === 'string' && r.startsWith('__SPECTRA_E2E_ERROR__')) {
+      throw new Error(`DOCX export returned: ${r}`);
+    }
     expect(existsSync(dest)).toBe(true);
     // A real .docx is an OOXML zip — the "PK" local-file-header signature.
     // (The editable-<w:t>-runs fidelity is proven in tests/test_office_export.py;

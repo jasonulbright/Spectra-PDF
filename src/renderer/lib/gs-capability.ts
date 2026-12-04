@@ -391,6 +391,10 @@ export function openGsSetup(): void {
  * resolving lights the surfaces up without a restart.
  */
 export function pinGsCapability(answer: BridgeAnswer | null): GsCapability {
+  // A resolver call started before the pin must not publish over it when it
+  // eventually settles. In particular, the E2E absent-capability seam can be
+  // reached while the launch probe is still in flight.
+  probeSeq++;
   inFlight = null;
   if (answer === null) {
     pinned = null;
