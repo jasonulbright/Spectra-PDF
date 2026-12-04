@@ -170,8 +170,12 @@ fn validate_signed_install_tree_with_cache_policy(
     if is_link_or_reparse(&signature_meta) || !signature_meta.is_file() || signature_meta.len() > 4096 {
         return Err("The payload inventory signature is not a plain bounded file".to_string());
     }
-    let signature_text = fs::read_to_string(&signature_path)
+    let encoded_signature = fs::read_to_string(&signature_path)
         .map_err(|e| format!("Cannot read {}: {e}", signature_path.display()))?;
+    // Tauri's signer stores the detached signature as base64-encoded minisign
+    // text in the installer resource. Decode that outer encoding before the
+    // minisign parser reads the four-line signature.
+    let signature_text = super::verify::signature_text(&encoded_signature)?;
     let signature = super::verify::signature(&signature_text)?;
     super::verify::verify_reader(
         inventory_bytes.as_slice(),
@@ -611,6 +615,7 @@ fn validate_python_312_bytecode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
 
     #[test]
     fn staged_engine_diagnostic_is_bounded_and_contains_no_control_characters() {
@@ -894,10 +899,30 @@ mod tests {
         let root = temp.path();
         fs::write(root.join(INVENTORY_FILE), inventory()).unwrap();
         let portable_signature = super::super::verify::signature_text(super::super::verify::fixtures::PORTABLE_SIG).unwrap();
-        fs::write(root.join(format!("{INVENTORY_FILE}.sig")), portable_signature).unwrap();
+        let encoded_signature = base64::engine::general_purpose::STANDARD.encode(portable_signature);
+        fs::write(root.join(format!("{INVENTORY_FILE}.sig")), encoded_signature).unwrap();
         let key = super::super::verify::public_key(super::super::verify::fixtures::PUBLIC_KEY).unwrap();
         let version = Version::parse("2026.1101.160").unwrap();
         let error = validate_signed_install_tree(root, version, &key).unwrap_err();
         assert!(error.contains("signature is for spectrapdf-2026.1101.160-portable.zip"), "{error}");
+    }
+
+    #[test]
+    fn validates_a_base64_encoded_inventory_signature() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let inventory = include_bytes!("fixtures/spectrapdf-2026.1204.177-payload-files.txt");
+        fs::write(root.join(INVENTORY_FILE), inventory).unwrap();
+        fs::write(
+            root.join(INVENTORY_SIGNATURE_FILE),
+            include_str!("fixtures/installed-update-inventory.sig.b64"),
+        )
+        .unwrap();
+        fs::write(root.join(MAIN_EXE), b"exe").unwrap();
+        let key = super::super::verify::public_key(include_str!("fixtures/installed-update-test-pubkey.b64"))
+            .unwrap();
+        let version = Version::parse("2026.1204.177").unwrap();
+
+        validate_signed_install_tree(root, version, &key).unwrap();
     }
 }

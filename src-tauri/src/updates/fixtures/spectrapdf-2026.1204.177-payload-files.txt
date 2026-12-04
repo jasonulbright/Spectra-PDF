@@ -1,0 +1,3 @@
+payload-files.txt
+payload-files.txt.sig
+spectrapdf.exe
