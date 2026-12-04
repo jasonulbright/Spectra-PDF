@@ -1251,6 +1251,43 @@ mod trial {
             && (record.activation_ready_at_ms.is_none() || record.activation_observed)
     }
 
+    fn start_record_identity_matches(grant: &StartRecord, expected: &StartRecord) -> bool {
+        grant.run_id == expected.run_id
+            && grant.version == expected.version
+            && grant.pipe_id == expected.pipe_id
+            && grant.process_id == expected.process_id
+            && grant.process_started == expected.process_started
+            && grant.system_pid == expected.system_pid
+            && grant.hidden == expected.hidden
+    }
+
+    fn activation_grant_matches(grant: &StartRecord, expected: &StartRecord) -> bool {
+        grant.activation_granted && start_record_identity_matches(grant, expected)
+    }
+
+    fn publish_activation_grant(path: &Path, expected: &StartRecord) -> Result<(), String> {
+        let mut grant = super::super::portable_update::read_json::<StartRecord>(path)
+            .ok_or("The protected candidate start record cannot be read")?;
+        if !start_record_identity_matches(&grant, expected) || expected.system_pid != std::process::id() {
+            return Err("The candidate start record identity changed during activation".into());
+        }
+        grant.activation_granted = true;
+        super::super::portable_update::write_json(path, &grant)
+    }
+
+    fn input_release_authorized(signal: Option<u8>, durable_grant: bool) -> bool {
+        signal == Some(INPUT_ACTIVE_ACK) || durable_grant
+    }
+
+    fn durable_activation_grant(trial: &ClientTrial) -> bool {
+        let path = &trial.grant_path;
+        if !path.is_file() || !super::untrusted_writers(&path).is_ok_and(|writers| writers.is_empty()) {
+            return false;
+        }
+        let Some(grant) = super::super::portable_update::read_json::<StartRecord>(path) else { return false; };
+        activation_grant_matches(&grant, &trial.record)
+    }
+
     pub(super) fn activated_record(record: &JobRecord) -> JobRecord {
         let mut activated = record.clone();
         activated.phase = Phase::Usable;
@@ -1275,7 +1312,7 @@ mod trial {
         }.map_err(|e| format!("Cannot persist the installed trial transaction: {e}"))
     }
 
-    #[derive(serde::Serialize, serde::Deserialize)]
+    #[derive(Clone, serde::Serialize, serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct StartRecord {
         run_id: String,
@@ -1285,11 +1322,14 @@ mod trial {
         process_started: u64,
         system_pid: u32,
         hidden: bool,
+        #[serde(default)]
+        activation_granted: bool,
     }
 
     struct ClientTrial {
         pipe: Pipe,
         record: StartRecord,
+        grant_path: PathBuf,
     }
 
     static CLIENT_TRIAL: OnceLock<ClientTrial> = OnceLock::new();
@@ -1762,7 +1802,8 @@ mod trial {
         write_job_record(transaction_path, transaction)?;
         let record = StartRecord {
             run_id: transaction.run_id.clone(), version: transaction.version.clone(), pipe_id, process_id: candidate.id,
-            process_started: started, system_pid: std::process::id(), hidden: request.hidden,
+            process_started: started, system_pid: std::process::id(),
+            hidden: request.hidden, activation_granted: false,
         };
         super::super::portable_update::write_json(&app_layout.dir.join(START_RECORD), &record)?;
         if !request.hidden { request.wait_for_candidate_watch(TRIAL_CLOSE_TIMEOUT)?; }
@@ -1849,12 +1890,22 @@ mod trial {
                         }
                         return Err("Cannot persist the activated update trial".into());
                     }
-                    *transaction = active_record;
-                    // Do not let the candidate release input until success is
-                    // durable. The activated record is the commit point; a
-                    // failed write reply cannot tell us whether the candidate
-                    // received the byte, so never kill it based on that ambiguity.
-                    if pipe.send(INPUT_ACTIVE_ACK).is_err() {
+                    *transaction = active_record.clone();
+                    // SYSTEM's private journal commits the update. Also publish
+                    // an exact, read-only-to-users grant in the installed update
+                    // directory before the reply: the candidate cannot read the
+                    // SYSTEM journal if the pipe reply is lost.
+                    let grant_path = app_layout.dir.join(START_RECORD);
+                    let grant_published = publish_activation_grant(&grant_path, &record);
+                    if let Err(error) = &grant_published {
+                        eprintln!("[update] cannot publish candidate activation grant; using the live pipe ACK: {error}");
+                    }
+                    // A failed pipe write is ambiguous. The exact durable grant
+                    // lets this process continue, so keep listening for a real
+                    // first-window signal instead of ending cleanup immediately.
+                    // Grant publication failure never suppresses a working ACK.
+                    let ack_sent = pipe.send(INPUT_ACTIVE_ACK).is_ok();
+                    if !ack_sent && grant_published.is_err() {
                         return Ok(TrialResult::Activated(None));
                     }
                     // The native activation callback returns only after the
@@ -1945,7 +1996,7 @@ mod trial {
             return false;
         }
         let Ok(Some(pipe)) = Pipe::client(&record.pipe_id, "trial") else { return false; };
-        pipe.server_is_system(Some(record.system_pid)) && CLIENT_TRIAL.set(ClientTrial { pipe, record }).is_ok()
+        pipe.server_is_system(Some(record.system_pid)) && CLIENT_TRIAL.set(ClientTrial { pipe, record, grant_path: path }).is_ok()
     }
 
     pub fn trial_is_hidden() -> Option<bool> { CLIENT_TRIAL.get().map(|trial| trial.record.hidden) }
@@ -1988,13 +2039,25 @@ mod trial {
         let Some(trial) = CLIENT_TRIAL.get() else { return Err("This process has no installed update trial".into()); };
         trial.pipe.send(INPUT_ACTIVE)?;
         let deadline = Instant::now() + TRIAL_ACTIVATION_TIMEOUT;
+        let grant_check_at = Instant::now() + Duration::from_millis(100);
         while Instant::now() < deadline {
-            if let Some(signal) = trial.pipe.receive_client_signal()? {
-                if signal != INPUT_ACTIVE_ACK { return Err("SYSTEM returned an invalid activation reply".into()); }
-                return Ok(());
+            match trial.pipe.receive_client_signal() {
+                Ok(Some(INPUT_ACTIVE_ACK)) => return Ok(()),
+                Ok(Some(signal)) => {
+                    if input_release_authorized(Some(signal), durable_activation_grant(trial)) { return Ok(()); }
+                    return Err("SYSTEM returned an invalid activation reply".into());
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    if input_release_authorized(None, durable_activation_grant(trial)) { return Ok(()); }
+                    return Err("SYSTEM did not durably authorize input activation".into());
+                }
             }
+            if Instant::now() >= grant_check_at
+                && input_release_authorized(None, durable_activation_grant(trial)) { return Ok(()); }
             std::thread::sleep(Duration::from_millis(15));
         }
+        if input_release_authorized(None, durable_activation_grant(trial)) { return Ok(()); }
         Err("SYSTEM did not durably accept the input-ready update trial".into())
     }
 
@@ -2028,6 +2091,74 @@ mod trial {
     mod tests {
         use super::*;
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+
+        #[test]
+        fn durable_input_release_grant_is_bound_to_the_committed_candidate() {
+            let start = StartRecord {
+                run_id: "run-a".to_string(),
+                version: "2026.1205.177".to_string(),
+                pipe_id: "pipe-a".to_string(),
+                process_id: 412,
+                process_started: 9_876,
+                system_pid: 100,
+                hidden: false,
+                activation_granted: true,
+            };
+            assert!(activation_grant_matches(&start, &start));
+            assert!(input_release_authorized(None, activation_grant_matches(&start, &start)),
+                "the exact durable commit authorizes input when the pipe ACK is lost");
+            assert!(input_release_authorized(Some(INPUT_ACTIVE_ACK), false),
+                "the normal pipe ACK remains sufficient");
+            assert!(!input_release_authorized(None, false),
+                "a missing ACK without a durable commit must keep input fenced");
+
+            let mut wrong_run = start.clone();
+            wrong_run.run_id = "run-b".to_string();
+            assert!(!activation_grant_matches(&wrong_run, &start));
+
+            let mut wrong_version = start.clone();
+            wrong_version.version = "2026.1205.178".to_string();
+            assert!(!activation_grant_matches(&wrong_version, &start));
+
+            let mut wrong_process = start.clone();
+            wrong_process.process_id += 1;
+            assert!(!activation_grant_matches(&wrong_process, &start));
+
+            let mut reused_process_id = start.clone();
+            reused_process_id.process_started += 1;
+            assert!(!activation_grant_matches(&reused_process_id, &start));
+
+            let mut ungranted = start.clone();
+            ungranted.activation_granted = false;
+            assert!(!activation_grant_matches(&ungranted, &start));
+
+            let mut wrong_coordinator = start.clone();
+            wrong_coordinator.system_pid += 1;
+            assert!(!activation_grant_matches(&wrong_coordinator, &start),
+                "a grant cannot authorize input for a different coordinator");
+        }
+
+        #[test]
+        fn activation_grant_is_persisted_by_replacing_the_protected_start_record() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join(START_RECORD);
+            let system_pid = std::process::id();
+            let start = StartRecord {
+                run_id: "run-file".to_string(),
+                version: "2026.1205.177".to_string(),
+                pipe_id: "pipe-file".to_string(),
+                process_id: 412,
+                process_started: 9_876,
+                system_pid,
+                hidden: false,
+                activation_granted: false,
+            };
+            super::super::super::portable_update::write_json(&path, &start).unwrap();
+            publish_activation_grant(&path, &start).unwrap();
+            let persisted = super::super::super::portable_update::read_json::<StartRecord>(&path).unwrap();
+            assert!(activation_grant_matches(&persisted, &start));
+            assert!(input_release_authorized(None, activation_grant_matches(&persisted, &start)));
+        }
 
         #[test]
         fn candidate_process_and_thread_acl_allow_observation_but_not_peer_mutation() {
@@ -2874,7 +3005,16 @@ fn finish_trial(
     super::portable_update::write_json(&layout.result_path(&record.run_id), &result)?;
     let _ = super::portable_update::write_json(&layout.last_result(), &result);
     let _ = fs::remove_file(layout.inbox.join(format!("{}.apply", record.run_id)));
-    let _ = fs::remove_file(app_layout.dir.join(trial::START_RECORD));
+    // If the commit is durable but no first-window signal arrived, retain the
+    // exact candidate grant while that process is still alive. This closes the
+    // race where cleanup could remove the candidate's only user-readable proof
+    // before its activation callback checks it after an ambiguous pipe write.
+    let preserve_candidate_grant = usable_at_ms.is_none() && record.usable_at_ms.is_none()
+        && record.candidate.as_ref().is_some_and(|identity|
+            trial::observe_candidate_identity(identity).is_some());
+    if !preserve_candidate_grant {
+        let _ = fs::remove_file(app_layout.dir.join(trial::START_RECORD));
+    }
     let _ = fs::remove_dir_all(&app_layout.staged);
     let _ = fs::remove_file(&app_layout.staged_record);
     let _ = fs::remove_dir_all(&app_layout.backup);
