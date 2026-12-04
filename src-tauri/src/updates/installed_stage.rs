@@ -906,4 +906,23 @@ mod tests {
         let error = validate_signed_install_tree(root, version, &key).unwrap_err();
         assert!(error.contains("signature is for spectrapdf-2026.1101.160-portable.zip"), "{error}");
     }
+
+    #[test]
+    fn validates_a_base64_encoded_inventory_signature() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let inventory = include_bytes!("fixtures/spectrapdf-2026.1204.177-payload-files.txt");
+        fs::write(root.join(INVENTORY_FILE), inventory).unwrap();
+        fs::write(
+            root.join(INVENTORY_SIGNATURE_FILE),
+            include_str!("fixtures/installed-update-inventory.sig.b64"),
+        )
+        .unwrap();
+        fs::write(root.join(MAIN_EXE), b"exe").unwrap();
+        let key = super::super::verify::public_key(include_str!("fixtures/installed-update-test-pubkey.b64"))
+            .unwrap();
+        let version = Version::parse("2026.1204.177").unwrap();
+
+        validate_signed_install_tree(root, version, &key).unwrap();
+    }
 }
