@@ -659,13 +659,22 @@ fn report_committed_trial(restored: &mut Restored, state: &Path, run_id: String,
 
 /// An account reads its waiter record at its next start, and another account
 /// can apply in between, so versions decide which record is current. The
-/// waiter result stays when it names a newer version, or the same version
-/// while the install folder does not record its success.
+/// waiter result stays when it names a newer version. For the same version a
+/// success in the install folder replaces it, and a failure there replaces a
+/// deferral.
 fn waiter_result_is_current(waiter: &LastApplyStatus, system: &LastApply) -> bool {
+    let waiter_outcome = waiter.outcome;
     let (Some(waiter), Some(installed)) = (Version::parse(&waiter.version), Version::parse(&system.version)) else {
         return false;
     };
-    waiter > installed || (waiter == installed && system.outcome != Outcome::Installed)
+    if waiter != installed {
+        return waiter > installed;
+    }
+    match system.outcome {
+        Outcome::Installed => false,
+        Outcome::Failed => waiter_outcome != Outcome::Deferred,
+        _ => true,
+    }
 }
 
 fn report_system_apply(restored: &mut Restored, state: &Path, record: &Path, running: Version) {
@@ -2291,6 +2300,21 @@ mod tests {
         assert_eq!(
             portable_update::read_json::<FailedRecord>(&state.join(system::FAILED_FILE)).map(|r| r.version),
             Some(NEWER_V.to_string())
+        );
+    }
+
+    #[test]
+    fn a_later_failure_of_a_deferred_version_replaces_the_unread_deferral() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let record = temp.path().join("last-apply.json");
+        last_apply(&record, Outcome::Failed, FAILED_V);
+        waiter_record(&state, "mine", Outcome::Deferred, FAILED_V);
+        let restored = start_below(&state, &record);
+        assert_eq!(restored.last.map(|l| l.outcome), Some(Outcome::Failed));
+        assert_eq!(
+            portable_update::read_json::<FailedRecord>(&state.join(system::FAILED_FILE)).map(|r| r.version),
+            Some(FAILED_V.to_string())
         );
     }
 
