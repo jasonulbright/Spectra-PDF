@@ -631,16 +631,32 @@ fn unseen_system_apply(state: &Path, record: &Path, running: Version) -> Option<
     (current && !apply_seen(state, &last)).then_some(last)
 }
 
+/// A seen record no longer names its failed version, so a failure of a newer
+/// version stays unseen until the failed record holds that version or a later
+/// one.
+fn remember_settled_apply(state: &Path, record: &LastApply, running: Version) {
+    if record.outcome == Outcome::Failed {
+        if let Some(version) = Version::parse(&record.version).filter(|v| *v > running) {
+            let held = portable_update::read_json::<FailedRecord>(&state.join(system::FAILED_FILE))
+                .and_then(|r| Version::parse(&r.version))
+                .is_some_and(|recorded| recorded >= version);
+            if !held {
+                return;
+            }
+        }
+    }
+    remember_apply(state, record);
+}
+
 /// Takes the waiter's record from the state folder.
-fn take_waiter_apply(state: &Path) -> Option<LastApplyStatus> {
+fn take_waiter_apply(state: &Path) -> Option<LastApply> {
     let path = state.join(system::LAST_APPLY_FILE);
     let record: LastApply = portable_update::read_json(&path)?;
     let _ = std::fs::remove_file(&path);
     if record.outcome != Outcome::Deferred && apply_seen(state, &record) {
         return None;
     }
-    remember_apply(state, &record);
-    Some(LastApplyStatus { outcome: record.outcome, version: record.version })
+    Some(record)
 }
 
 /// The app a restart trial committed reports its own success: SYSTEM and the
@@ -682,7 +698,7 @@ fn report_system_apply(restored: &mut Restored, state: &Path, record: &Path, run
         return;
     };
     if restored.last.as_ref().is_some_and(|waiter| waiter_result_is_current(waiter, &system_last)) {
-        remember_apply(state, &system_last);
+        remember_settled_apply(state, &system_last, running);
         return;
     }
     restored.last = Some(LastApplyStatus {
@@ -692,17 +708,9 @@ fn report_system_apply(restored: &mut Restored, state: &Path, record: &Path, run
     if system_last.outcome == Outcome::Failed {
         restored.failed = Version::parse(&system_last.version);
         let _ = std::fs::create_dir_all(state);
-        let failed = state.join(system::FAILED_FILE);
-        let _ = settle_failed(&failed, restored.last.as_ref());
-        // A seen record no longer names its failed version, so it stays unseen
-        // until the account holds that version itself.
-        let held = portable_update::read_json::<FailedRecord>(&failed)
-            .is_some_and(|r| r.version == system_last.version);
-        if !held {
-            return;
-        }
+        let _ = settle_failed(&state.join(system::FAILED_FILE), restored.last.as_ref());
     }
-    remember_apply(state, &system_last);
+    remember_settled_apply(state, &system_last, running);
 }
 
 /// Writes the failed record for a failed last apply of a newer version, and
@@ -1454,8 +1462,12 @@ fn restore_installed_in(state: &Path) -> Restored {
 fn restore_installed_in_for_version(state: &Path, running: Version) -> Restored {
     let _ = std::fs::remove_dir_all(state.join("waiter"));
     let _ = std::fs::remove_dir_all(state.join("fallback"));
-    let last = take_waiter_apply(state);
+    let taken = take_waiter_apply(state);
+    let last = taken.as_ref().map(|r| LastApplyStatus { outcome: r.outcome, version: r.version.clone() });
     let failed = settle_failed(&state.join(system::FAILED_FILE), last.as_ref());
+    if let Some(record) = &taken {
+        remember_settled_apply(state, record, running);
+    }
     let pending_path = state.join(system::PENDING_RUN_FILE);
     let pending: Option<PendingRun> = portable_update::read_json(&pending_path);
     let Some(pending) = pending else {
@@ -2342,6 +2354,26 @@ mod tests {
             failed_installed_version_in(&state, &state.join(system::FAILED_FILE), &record, running),
             Version::parse(FAILED_V)
         );
+    }
+
+    #[test]
+    fn a_waiter_failure_the_account_cannot_record_keeps_the_install_folder_record_unseen() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let record = temp.path().join("last-apply.json");
+        let failed = state.join(system::FAILED_FILE);
+        std::fs::create_dir_all(&failed).unwrap();
+        last_apply(&record, Outcome::Failed, FAILED_V);
+        let shared: LastApply = portable_update::read_json(&record).unwrap();
+        waiter_record(&state, &shared.run_id, Outcome::Failed, FAILED_V);
+        assert!(start_below(&state, &record).last.is_some());
+        assert!(!state.join(SEEN_APPLY_FILE).exists());
+        let running = Version::parse("2099.1001.159").unwrap();
+        assert_eq!(failed_installed_version_in(&state, &failed, &record, running), Version::parse(FAILED_V));
+        std::fs::remove_dir(&failed).unwrap();
+        assert!(start_below(&state, &record).last.is_some());
+        assert_eq!(start_below(&state, &record).last, None);
+        assert_eq!(failed_installed_version_in(&state, &failed, &record, running), Version::parse(FAILED_V));
     }
 
     #[test]
