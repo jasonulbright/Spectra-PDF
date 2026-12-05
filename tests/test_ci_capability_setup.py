@@ -3195,6 +3195,7 @@ def test_native_resource_signing_is_local_noop_and_signature_audit_fails_closed(
 @pytest.mark.skipif(not shutil.which("powershell"), reason="needs Windows PowerShell")
 def test_signature_audit_rejects_unsigned_packages_and_archived_images(tmp_path: Path) -> None:
     """App packages are verified, and an image inside an archive fails the gate."""
+    import io
     import struct
     import zipfile
 
@@ -3210,6 +3211,23 @@ def test_signature_audit_rejects_unsigned_packages_and_archived_images(tmp_path:
     with zipfile.ZipFile(root / "library.jar", "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("native/hidden.bin", bytes(payload))
         archive.writestr("notes.txt", "MZ is only text here " * 8)
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w") as nested:
+        nested.writestr("deep.dll", bytes(payload))
+    with zipfile.ZipFile(root / "outer.zip", "w") as outer:
+        outer.writestr("inner.jar", inner.getvalue())
+    prefixed = io.BytesIO()
+    with zipfile.ZipFile(prefixed, "w") as tool:
+        tool.writestr("tool.pyd", bytes(payload))
+    (root / "tool.pyz").write_bytes(b"#!/usr/bin/env python\n" + prefixed.getvalue())
+    far = bytearray(6000)
+    far[:2] = b"MZ"
+    struct.pack_into("<I", far, 0x3C, 5000)
+    far[5000:5004] = b"PE\0\0"
+    with zipfile.ZipFile(root / "far.zip", "w", zipfile.ZIP_DEFLATED) as distant:
+        distant.writestr("far.bin", bytes(far))
+    with zipfile.ZipFile(root / "clean.zip", "w") as clean:
+        clean.writestr("readme.txt", "no native image " * 8)
 
     audit = subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
@@ -3220,7 +3238,11 @@ def test_signature_audit_rejects_unsigned_packages_and_archived_images(tmp_path:
     report = "".join(audit.stderr.split())
     assert "verbs.msix" in report
     assert "library.jar::native/hidden.bin" in report
+    assert "outer.zip::inner.jar::deep.dll" in report
+    assert "tool.pyz::tool.pyd" in report
+    assert "far.zip::far.bin" in report
     assert "notes.txt" not in report
+    assert "clean.zip" not in report
 
 
 def test_release_workflows_audit_the_installed_native_payload_tree() -> None:

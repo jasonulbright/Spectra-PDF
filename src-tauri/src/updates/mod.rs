@@ -1224,7 +1224,8 @@ async fn prepare_portable(app: &AppHandle, offer: &Offer, automatic: bool) -> Re
             .map_err(UpdateError::other)?;
         let _ = std::fs::remove_file(&layout.staged_record);
         let _ = std::fs::remove_dir_all(&layout.staged);
-        std::fs::rename(&layout.staging, &layout.staged).map_err(io)?;
+        portable_update::publish_folder(&layout.staging, &layout.staged, portable_update::STAGE_PUBLISH_PATIENCE)
+            .map_err(io)?;
         portable_update::write_json(
             &layout.staged_record,
             &StagedRecord {

@@ -20,9 +20,6 @@ const MAX_INVENTORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INVENTORY_ENTRIES: usize = 250_000;
 const MAX_STAGE_DIAGNOSTIC_BYTES: usize = 4096;
 const MAX_STAGE_DIAGNOSTIC_CHARS: usize = 512;
-/// Preparation runs while the installed app stays usable, so it can wait out a
-/// scanner that still reads the new tree.
-const STAGE_PUBLISH_PATIENCE: Duration = Duration::from_secs(60);
 const ALLOWED_EXTRA_FILES: [&str; 3] = ["uninstall.exe", "install-record.json", "install-record.json.tmp"];
 const LEGACY_LIBREOFFICE_PYTHON_ROOTS: [&str; 6] = [
     "libreoffice/program",
@@ -266,7 +263,7 @@ pub fn prepare_package(
         copy_verified_uninstaller(uninstaller, uninstaller_signature_text, &layout.staging, new_version, key)?;
         let estimated_size_kib = tree_size_kib(&layout.staging);
         check(&layout.staging, new_version)?;
-        portable_update::publish_folder(&layout.staging, &layout.staged, STAGE_PUBLISH_PATIENCE)
+        portable_update::publish_folder(&layout.staging, &layout.staged, portable_update::STAGE_PUBLISH_PATIENCE)
             .map_err(|e| format!("Cannot publish the prepared update: {e}"))?;
         if let Err(error) = portable_update::write_json(
             &layout.staged_record,

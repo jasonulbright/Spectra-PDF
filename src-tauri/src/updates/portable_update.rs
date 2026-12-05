@@ -373,6 +373,10 @@ fn retried(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()>
     }
 }
 
+/// Preparation runs while the app stays usable, so it can wait out a scanner
+/// that still reads the new tree.
+pub(super) const STAGE_PUBLISH_PATIENCE: Duration = Duration::from_secs(60);
+
 /// Publishes a finished folder by rename. Windows refuses the rename while any
 /// process holds a file inside it, and a scanner can hold a freshly written or
 /// freshly executed tree for several seconds. Only a refusal of that kind is
