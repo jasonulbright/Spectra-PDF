@@ -3228,6 +3228,17 @@ def test_signature_audit_rejects_unsigned_packages_and_archived_images(tmp_path:
         distant.writestr("far.bin", bytes(far))
     with zipfile.ZipFile(root / "clean.zip", "w") as clean:
         clean.writestr("readme.txt", "no native image " * 8)
+    plain = io.BytesIO()
+    with zipfile.ZipFile(plain, "w") as padded:
+        padded.writestr("padded.dll", bytes(payload))
+    (root / "padded.zip").write_bytes(plain.getvalue() + bytes(512))
+    with zipfile.ZipFile(root / "wrapper.zip", "w") as wrapper:
+        wrapper.writestr("inner.pyz", b"#!/usr/bin/env python\n" + prefixed.getvalue())
+    with zipfile.ZipFile(root / "many.zip", "w") as many:
+        for index in range(65600):
+            many.writestr(f"empty/{index}", b"")
+    many_bytes = (root / "many.zip").read_bytes()
+    (root / "many.pyz").write_bytes(b"#!/usr/bin/env python\n" + many_bytes)
 
     audit = subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
@@ -3243,6 +3254,36 @@ def test_signature_audit_rejects_unsigned_packages_and_archived_images(tmp_path:
     assert "far.zip::far.bin" in report
     assert "notes.txt" not in report
     assert "clean.zip" not in report
+    assert "padded.zip::padded.dll" in report
+    assert "wrapper.zip::inner.pyz::tool.pyd" in report
+    assert "many." not in report
+    assert "Cannotreadthearchive" not in report
+
+
+@pytest.mark.skipif(not shutil.which("powershell"), reason="needs Windows PowerShell")
+def test_signature_audit_fails_on_a_damaged_archive(tmp_path: Path) -> None:
+    import struct
+    import zipfile
+
+    payload = bytearray(128)
+    payload[:2] = b"MZ"
+    struct.pack_into("<I", payload, 0x3C, 64)
+    payload[64:68] = b"PE\0\0"
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "app.exe").write_bytes(payload)
+    with zipfile.ZipFile(root / "cut.zip", "w") as archive:
+        archive.writestr("a.txt", "text " * 20)
+    whole = (root / "cut.zip").read_bytes()
+    (root / "cut.zip").write_bytes(whole[:-10])
+
+    audit = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+         str(ROOT / "scripts" / "audit-native-signatures.ps1"), "-Root", str(root)],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert audit.returncode != 0
+    assert "Cannotreadthearchive" in "".join(audit.stderr.split())
 
 
 def test_release_workflows_audit_the_installed_native_payload_tree() -> None:
