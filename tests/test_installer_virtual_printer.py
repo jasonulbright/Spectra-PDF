@@ -67,11 +67,14 @@ def test_a_real_uninstall_drops_the_marker_keys_empty_parents_after_the_printers
     assert guarded.index(REMOVE) < guarded.index(drop), "the marker key is still there"
     macro = _block("!macro SPECTRA_DROP_EMPTY_MARKER_PARENTS")
     lines = [line.strip() for line in macro.strip().splitlines()]
+    # The update trial build installs no printer, so it has no marker parents.
     assert lines == [
+        "!ifndef SPECTRA_UPDATE_TRIAL",
         "SetRegView 32",
         'DeleteRegKey /ifnosubkeys /ifnovalues HKLM "${SPECTRA_PRODUCT_KEY}"',
         'DeleteRegKey /ifnosubkeys /ifnovalues HKLM "${SPECTRA_PUBLISHER_KEY}"',
         "SetRegView lastused",
+        "!endif",
     ]
 
 
