@@ -93,7 +93,10 @@ function stagingLeftovers(): string[] {
 /** The PIDs of processes running the exact E2E binary, not another installed
  * Spectra PDF copy that happens to share its image name. */
 function runningAppPids(): Set<number> {
+  // Redirected Windows PowerShell output uses the OEM code page unless set, so
+  // a non-ASCII checkout path would never match.
   const query =
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ' +
     'Get-CimInstance Win32_Process -Filter "Name=\'spectrapdf.exe\'" | ' +
     'ForEach-Object { "$($_.ProcessId)`t$($_.ExecutablePath)" }';
   const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], {
