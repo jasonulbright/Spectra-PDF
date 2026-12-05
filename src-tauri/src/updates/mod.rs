@@ -579,15 +579,29 @@ fn failed_installed_version_in(state: &Path, failed: &Path, system_record: &Path
         })
 }
 
-// ── The system apply record ───────────────────────────────────────────────
+// ── Apply records of the installed app ────────────────────────────────
+//
+// The SYSTEM task writes one record into the install folder, where the account
+// cannot remove it. The waiter writes another into the account's state folder.
+// A restart trial is committed before either is certain to exist. The account
+// keeps the identity of the last apply it showed, so one apply shows once.
 
-const SEEN_SYSTEM_APPLY_FILE: &str = "installed-apply-seen.json";
+const SEEN_APPLY_FILE: &str = "installed-apply-seen.json";
 
-/// The apply record in the install folder that still describes this install
-/// and that this account has not been shown. The SYSTEM task writes it and
-/// the account cannot remove it, so the account keeps a copy of what it saw.
-/// A success describes only the running version, and a failure or deferral
-/// only a newer one.
+fn apply_seen(state: &Path, record: &LastApply) -> bool {
+    portable_update::read_json::<LastApply>(&state.join(SEEN_APPLY_FILE)).is_some_and(|seen| {
+        seen.run_id == record.run_id && seen.outcome == record.outcome && seen.version == record.version
+    })
+}
+
+fn remember_apply(state: &Path, record: &LastApply) {
+    let _ = std::fs::create_dir_all(state);
+    let _ = portable_update::write_json(&state.join(SEEN_APPLY_FILE), record);
+}
+
+/// The record in the install folder that still describes this install and that
+/// this account has not been shown. A success describes only the running
+/// version, and a failure or deferral only a newer one.
 fn unseen_system_apply(state: &Path, record: &Path, running: Version) -> Option<LastApply> {
     let last: LastApply = portable_update::read_json(record)?;
     let version = Version::parse(&last.version)?;
@@ -596,21 +610,40 @@ fn unseen_system_apply(state: &Path, record: &Path, running: Version) -> Option<
     } else {
         version > running
     };
-    let seen: Option<LastApply> = portable_update::read_json(&state.join(SEEN_SYSTEM_APPLY_FILE));
-    (current && seen.as_ref() != Some(&last)).then_some(last)
+    (current && !apply_seen(state, &last)).then_some(last)
 }
 
-fn take_system_apply(state: &Path, record: &Path, running: Version) -> Option<LastApply> {
-    let last = unseen_system_apply(state, record, running)?;
-    let _ = std::fs::create_dir_all(state);
-    let _ = portable_update::write_json(&state.join(SEEN_SYSTEM_APPLY_FILE), &last);
-    Some(last)
+/// Takes the waiter's record from the state folder.
+fn take_waiter_apply(state: &Path) -> Option<LastApplyStatus> {
+    let path = state.join(system::LAST_APPLY_FILE);
+    let record: LastApply = portable_update::read_json(&path)?;
+    let _ = std::fs::remove_file(&path);
+    if apply_seen(state, &record) {
+        return None;
+    }
+    remember_apply(state, &record);
+    Some(LastApplyStatus { outcome: record.outcome, version: record.version })
+}
+
+/// The app a restart trial committed reports its own success: SYSTEM and the
+/// waiter write their records after this start can already have read them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn report_committed_trial(restored: &mut Restored, state: &Path, run_id: String, running: Version) {
+    let record = LastApply {
+        run_id,
+        outcome: Outcome::Installed,
+        version: running.to_string(),
+        from_version: None,
+    };
+    restored.last = Some(LastApplyStatus { outcome: record.outcome, version: record.version.clone() });
+    remember_apply(state, &record);
 }
 
 fn report_system_apply(restored: &mut Restored, state: &Path, record: &Path, running: Version) {
-    let Some(system_last) = take_system_apply(state, record, running) else {
+    let Some(system_last) = unseen_system_apply(state, record, running) else {
         return;
     };
+    remember_apply(state, &system_last);
     restored.last = Some(LastApplyStatus {
         outcome: system_last.outcome,
         version: system_last.version.clone(),
@@ -1332,6 +1365,10 @@ fn restore_installed(app: &AppHandle) -> Restored {
     let Some(root) = exe.parent() else { return restored };
     let layout = Layout::new(root);
     report_system_apply(&mut restored, &state, &layout.last_apply, Version::running());
+    #[cfg(windows)]
+    if let Some(run_id) = system::trial_run_id() {
+        report_committed_trial(&mut restored, &state, run_id, Version::running());
+    }
     if restored.staged.is_some() { return restored; }
     if layout.swap_record.exists() { return restored; }
     let Some(mut record) = portable_update::read_json::<installed_stage::InstalledStageRecord>(&layout.staged_record) else {
@@ -1366,7 +1403,7 @@ fn restore_installed_in(state: &Path) -> Restored {
 fn restore_installed_in_for_version(state: &Path, running: Version) -> Restored {
     let _ = std::fs::remove_dir_all(state.join("waiter"));
     let _ = std::fs::remove_dir_all(state.join("fallback"));
-    let last = take_last_apply(&state.join(system::LAST_APPLY_FILE));
+    let last = take_waiter_apply(state);
     let failed = settle_failed(&state.join(system::FAILED_FILE), last.as_ref());
     let pending_path = state.join(system::PENDING_RUN_FILE);
     let pending: Option<PendingRun> = portable_update::read_json(&pending_path);
@@ -2081,7 +2118,7 @@ mod tests {
         let record = temp.path().join("last-apply.json");
         last_apply(&record, Outcome::Installed, FAILED_V);
         assert_eq!(system_start(temp.path(), &record, NEWER_V).last, None);
-        assert!(!temp.path().join(SEEN_SYSTEM_APPLY_FILE).exists());
+        assert!(!temp.path().join(SEEN_APPLY_FILE).exists());
     }
 
     #[test]
@@ -2102,6 +2139,59 @@ mod tests {
         assert_eq!(failed_installed_version_in(temp.path(), &failed, &record, running), Version::parse(FAILED_V));
         release_failed_in(&failed, Version::parse(FAILED_V).unwrap());
         assert_eq!(failed_installed_version_in(temp.path(), &failed, &record, running), None);
+    }
+
+    fn apply_record(path: &Path, run_id: &str, version: &str, from_version: Option<&str>) {
+        portable_update::write_json(
+            path,
+            &LastApply {
+                run_id: run_id.to_string(),
+                outcome: Outcome::Installed,
+                version: version.to_string(),
+                from_version: from_version.map(str::to_string),
+            },
+        )
+        .unwrap();
+    }
+
+    fn installed_start(state: &Path, record: &Path, trial_run: Option<&str>) -> Option<String> {
+        let running = Version::parse(FAILED_V).unwrap();
+        let mut restored = restore_installed_in_for_version(state, running);
+        report_system_apply(&mut restored, state, record, running);
+        if let Some(run_id) = trial_run {
+            report_committed_trial(&mut restored, state, run_id.to_string(), running);
+        }
+        restored.last.map(|l| l.version)
+    }
+
+    #[test]
+    fn a_committed_trial_reports_its_success_once_before_either_record_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let record = temp.path().join("last-apply.json");
+        apply_record(&record, "earlier", "2099.1001.159", Some("2099.901.158"));
+        assert_eq!(installed_start(&state, &record, Some("run")), Some(FAILED_V.to_string()));
+        apply_record(&record, "run", FAILED_V, Some("2099.1001.159"));
+        apply_record(&state.join(system::LAST_APPLY_FILE), "run", FAILED_V, None);
+        assert_eq!(installed_start(&state, &record, None), None);
+        assert!(!state.join(system::LAST_APPLY_FILE).exists());
+    }
+
+    #[test]
+    fn the_system_and_waiter_records_of_one_apply_report_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let record = temp.path().join("last-apply.json");
+        apply_record(&record, "run", FAILED_V, Some("2099.1001.159"));
+        assert_eq!(installed_start(&state, &record, None), Some(FAILED_V.to_string()));
+        apply_record(&state.join(system::LAST_APPLY_FILE), "run", FAILED_V, None);
+        assert_eq!(installed_start(&state, &record, None), None);
+
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        apply_record(&other.join(system::LAST_APPLY_FILE), "run", FAILED_V, None);
+        assert_eq!(installed_start(&other, &record, None), Some(FAILED_V.to_string()));
+        assert_eq!(installed_start(&other, &record, None), None);
     }
 
     #[test]
