@@ -560,7 +560,65 @@ fn failed_version_in(failed: &Path, last_apply: &Path) -> Option<Version> {
 }
 
 fn failed_version(app: &AppHandle, container: ContainerKind) -> Option<Version> {
-    failure_paths(app, container).and_then(|(failed, last)| failed_version_in(&failed, &last))
+    let (failed, last) = failure_paths(app, container)?;
+    if container == ContainerKind::Installed {
+        let state = state_dir(app).ok()?;
+        return failed_installed_version_in(&state, &failed, &last, Version::running());
+    }
+    failed_version_in(&failed, &last)
+}
+
+fn failed_installed_version_in(state: &Path, failed: &Path, system_record: &Path, running: Version) -> Option<Version> {
+    portable_update::read_json::<FailedRecord>(failed)
+        .and_then(|r| Version::parse(&r.version))
+        .filter(|version| *version > running)
+        .or_else(|| {
+            unseen_system_apply(state, system_record, running)
+                .filter(|r| r.outcome == Outcome::Failed)
+                .and_then(|r| Version::parse(&r.version))
+        })
+}
+
+// ── The system apply record ───────────────────────────────────────────────
+
+const SEEN_SYSTEM_APPLY_FILE: &str = "installed-apply-seen.json";
+
+/// The apply record in the install folder that still describes this install
+/// and that this account has not been shown. The SYSTEM task writes it and
+/// the account cannot remove it, so the account keeps a copy of what it saw.
+/// A success describes only the running version, and a failure or deferral
+/// only a newer one.
+fn unseen_system_apply(state: &Path, record: &Path, running: Version) -> Option<LastApply> {
+    let last: LastApply = portable_update::read_json(record)?;
+    let version = Version::parse(&last.version)?;
+    let current = if last.outcome == Outcome::Installed {
+        version == running
+    } else {
+        version > running
+    };
+    let seen: Option<LastApply> = portable_update::read_json(&state.join(SEEN_SYSTEM_APPLY_FILE));
+    (current && seen.as_ref() != Some(&last)).then_some(last)
+}
+
+fn take_system_apply(state: &Path, record: &Path, running: Version) -> Option<LastApply> {
+    let last = unseen_system_apply(state, record, running)?;
+    let _ = std::fs::create_dir_all(state);
+    let _ = portable_update::write_json(&state.join(SEEN_SYSTEM_APPLY_FILE), &last);
+    Some(last)
+}
+
+fn report_system_apply(restored: &mut Restored, state: &Path, record: &Path, running: Version) {
+    let Some(system_last) = take_system_apply(state, record, running) else {
+        return;
+    };
+    restored.last = Some(LastApplyStatus {
+        outcome: system_last.outcome,
+        version: system_last.version.clone(),
+    });
+    if system_last.outcome == Outcome::Failed {
+        restored.failed = Version::parse(&system_last.version);
+        let _ = settle_failed(&state.join(system::FAILED_FILE), restored.last.as_ref());
+    }
 }
 
 /// Writes the failed record for a failed last apply of a newer version, and
@@ -1273,16 +1331,7 @@ fn restore_installed(app: &AppHandle) -> Restored {
     let Ok(exe) = std::env::current_exe() else { return restored };
     let Some(root) = exe.parent() else { return restored };
     let layout = Layout::new(root);
-    if let Some(system_last) = portable_update::read_json::<LastApply>(&layout.last_apply) {
-        restored.last = Some(LastApplyStatus {
-            outcome: system_last.outcome,
-            version: system_last.version.clone(),
-        });
-        if system_last.outcome == Outcome::Failed {
-            restored.failed = Version::parse(&system_last.version);
-            let _ = settle_failed(&state.join(system::FAILED_FILE), restored.last.as_ref());
-        }
-    }
+    report_system_apply(&mut restored, &state, &layout.last_apply, Version::running());
     if restored.staged.is_some() { return restored; }
     if layout.swap_record.exists() { return restored; }
     let Some(mut record) = portable_update::read_json::<installed_stage::InstalledStageRecord>(&layout.staged_record) else {
@@ -2003,6 +2052,56 @@ mod tests {
         )
         .unwrap();
         (temp, layout)
+    }
+
+    fn system_start(state: &Path, record: &Path, running: &str) -> Restored {
+        let mut restored = Restored::default();
+        report_system_apply(&mut restored, state, record, Version::parse(running).unwrap());
+        restored
+    }
+
+    #[test]
+    fn a_system_apply_record_that_stays_in_place_is_reported_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let record = temp.path().join("last-apply.json");
+        last_apply(&record, Outcome::Installed, FAILED_V);
+        let first = system_start(&state, &record, FAILED_V);
+        assert_eq!(first.last.map(|l| l.version), Some(FAILED_V.to_string()));
+        assert!(record.exists(), "the account cannot remove it");
+        assert_eq!(system_start(&state, &record, FAILED_V).last, None);
+        last_apply(&record, Outcome::Installed, NEWER_V);
+        let next = system_start(&state, &record, NEWER_V);
+        assert_eq!(next.last.map(|l| l.version), Some(NEWER_V.to_string()));
+    }
+
+    #[test]
+    fn a_system_success_record_of_another_version_is_not_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let record = temp.path().join("last-apply.json");
+        last_apply(&record, Outcome::Installed, FAILED_V);
+        assert_eq!(system_start(temp.path(), &record, NEWER_V).last, None);
+        assert!(!temp.path().join(SEEN_SYSTEM_APPLY_FILE).exists());
+    }
+
+    #[test]
+    fn a_seen_system_failure_does_not_return_after_a_click_lifts_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let record = temp.path().join("last-apply.json");
+        let failed = temp.path().join(system::FAILED_FILE);
+        let running = Version::parse("2099.1001.159").unwrap();
+        last_apply(&record, Outcome::Failed, FAILED_V);
+        assert_eq!(
+            failed_installed_version_in(temp.path(), &failed, &record, running),
+            Version::parse(FAILED_V),
+            "a failure that no start has read still counts"
+        );
+        let first = system_start(temp.path(), &record, "2099.1001.159");
+        assert_eq!(first.failed, Version::parse(FAILED_V));
+        assert_eq!(system_start(temp.path(), &record, "2099.1001.159").last, None);
+        assert_eq!(failed_installed_version_in(temp.path(), &failed, &record, running), Version::parse(FAILED_V));
+        release_failed_in(&failed, Version::parse(FAILED_V).unwrap());
+        assert_eq!(failed_installed_version_in(temp.path(), &failed, &record, running), None);
     }
 
     #[test]
