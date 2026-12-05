@@ -631,10 +631,6 @@ fn unseen_system_apply(state: &Path, record: &Path, running: Version) -> Option<
     (current && !apply_seen(state, &last)).then_some(last)
 }
 
-fn waiter_run_id(state: &Path) -> Option<String> {
-    portable_update::read_json::<LastApply>(&state.join(system::LAST_APPLY_FILE)).map(|r| r.run_id)
-}
-
 /// Takes the waiter's record from the state folder.
 fn take_waiter_apply(state: &Path) -> Option<LastApplyStatus> {
     let path = state.join(system::LAST_APPLY_FILE);
@@ -661,20 +657,23 @@ fn report_committed_trial(restored: &mut Restored, state: &Path, run_id: String,
     remember_apply(state, &record);
 }
 
-/// `waiter_run` is the run of the waiter record this start reported. A record
-/// of another run in the install folder is older than that one.
-fn report_system_apply(
-    restored: &mut Restored,
-    state: &Path,
-    record: &Path,
-    running: Version,
-    waiter_run: Option<&str>,
-) {
+/// An account reads its waiter record at its next start, and another account
+/// can apply in between, so versions decide which record is current. The
+/// waiter result stays when it names a newer version, or the same version
+/// while the install folder does not record its success.
+fn waiter_result_is_current(waiter: &LastApplyStatus, system: &LastApply) -> bool {
+    let (Some(waiter), Some(installed)) = (Version::parse(&waiter.version), Version::parse(&system.version)) else {
+        return false;
+    };
+    waiter > installed || (waiter == installed && system.outcome != Outcome::Installed)
+}
+
+fn report_system_apply(restored: &mut Restored, state: &Path, record: &Path, running: Version) {
     let Some(system_last) = unseen_system_apply(state, record, running) else {
         return;
     };
     remember_apply(state, &system_last);
-    if restored.last.is_some() && waiter_run.is_some_and(|run| run != system_last.run_id) {
+    if restored.last.as_ref().is_some_and(|waiter| waiter_result_is_current(waiter, &system_last)) {
         return;
     }
     restored.last = Some(LastApplyStatus {
@@ -1393,12 +1392,11 @@ fn restore_installed(app: &AppHandle) -> Restored {
     let Ok(state) = state_dir(app) else {
         return Restored::default();
     };
-    let waiter_run = waiter_run_id(&state);
     let mut restored = restore_installed_in(&state);
     let Ok(exe) = std::env::current_exe() else { return restored };
     let Some(root) = exe.parent() else { return restored };
     let layout = Layout::new(root);
-    report_system_apply(&mut restored, &state, &layout.last_apply, Version::running(), waiter_run.as_deref());
+    report_system_apply(&mut restored, &state, &layout.last_apply, Version::running());
     #[cfg(windows)]
     if let Some(run_id) = system::trial_run_id() {
         report_committed_trial(&mut restored, &state, run_id, Version::running());
@@ -2127,7 +2125,7 @@ mod tests {
 
     fn system_start(state: &Path, record: &Path, running: &str) -> Restored {
         let mut restored = Restored::default();
-        report_system_apply(&mut restored, state, record, Version::parse(running).unwrap(), None);
+        report_system_apply(&mut restored, state, record, Version::parse(running).unwrap());
         restored
     }
 
@@ -2190,9 +2188,8 @@ mod tests {
 
     fn installed_start(state: &Path, record: &Path, trial_run: Option<&str>) -> Option<String> {
         let running = Version::parse(FAILED_V).unwrap();
-        let waiter_run = waiter_run_id(state);
         let mut restored = restore_installed_in_for_version(state, running);
-        report_system_apply(&mut restored, state, record, running, waiter_run.as_deref());
+        report_system_apply(&mut restored, state, record, running);
         if let Some(run_id) = trial_run {
             report_committed_trial(&mut restored, state, run_id.to_string(), running);
         }
@@ -2240,9 +2237,8 @@ mod tests {
 
     fn start_below(state: &Path, record: &Path) -> Restored {
         let running = Version::parse("2099.1001.159").unwrap();
-        let waiter_run = waiter_run_id(state);
         let mut restored = restore_installed_in_for_version(state, running);
-        report_system_apply(&mut restored, state, record, running, waiter_run.as_deref());
+        report_system_apply(&mut restored, state, record, running);
         restored
     }
 
@@ -2269,6 +2265,33 @@ mod tests {
             );
             assert_eq!(start_below(&state, &record).last, None);
         }
+    }
+
+    #[test]
+    fn a_later_success_of_the_same_version_replaces_an_unread_waiter_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let record = temp.path().join("last-apply.json");
+        apply_record(&record, "other-account", FAILED_V, None);
+        waiter_record(&state, "mine", Outcome::Failed, FAILED_V);
+        assert_eq!(installed_start(&state, &record, None), Some(FAILED_V.to_string()));
+        assert!(seen_applies(&state).iter().any(|seen| seen.outcome == Outcome::Installed));
+    }
+
+    #[test]
+    fn a_newer_install_folder_failure_replaces_an_unread_waiter_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let record = temp.path().join("last-apply.json");
+        last_apply(&record, Outcome::Failed, NEWER_V);
+        waiter_record(&state, "mine", Outcome::Failed, FAILED_V);
+        let restored = start_below(&state, &record);
+        assert_eq!(restored.last.map(|l| l.version), Some(NEWER_V.to_string()));
+        assert_eq!(restored.failed, Version::parse(NEWER_V));
+        assert_eq!(
+            portable_update::read_json::<FailedRecord>(&state.join(system::FAILED_FILE)).map(|r| r.version),
+            Some(NEWER_V.to_string())
+        );
     }
 
     #[test]
