@@ -204,6 +204,15 @@ describe('bar view', () => {
     expect(barView({ ...base, manual: { status: 'failed', kind: 'signature' } })).toEqual({ kind: 'checkFailed', failure: 'signature' });
   });
 
+  it('shows a failed apply ahead of the offer of the same version', () => {
+    const failed = status({ phase: 'available', version: '1.0.1', lastApply: { outcome: 'failed', version: '1.0.1' } });
+    expect(barView({ ...base, status: failed, showLastApply: true })).toEqual({ kind: 'applied', outcome: 'failed', version: '1.0.1' });
+    expect(barView({ ...base, status: failed, showLastApply: false }).kind).toBe('available');
+    expect(barView({ ...base, status: failed, showLastApply: true, manual: 'checking' }).kind).toBe('available');
+    const newer = status({ phase: 'available', version: '1.0.2', lastApply: { outcome: 'failed', version: '1.0.1' } });
+    expect(barView({ ...base, status: newer, showLastApply: true }).kind).toBe('available');
+  });
+
   it('shows the last apply outcome once, behind any live state', () => {
     const applied = status({ lastApply: { outcome: 'deferred', version: '1.0.1' } });
     expect(barView({ ...base, status: applied, showLastApply: true })).toEqual({ kind: 'applied', outcome: 'deferred', version: '1.0.1' });

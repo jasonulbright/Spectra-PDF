@@ -106,6 +106,9 @@ export function UpdateBar({ checkSignal = 0, onRestart }: UpdateBarProps): React
     setDismissedPhase(status?.phase ?? null);
   }, [status?.phase]);
 
+  // The state under the apply message stays, so a failed version can be installed again.
+  const dismissApplied = useCallback(() => setShowLastApply(false), []);
+
   const install = useCallback(() => {
     setManual(null);
     void runInstallClick(deps);
@@ -125,7 +128,7 @@ export function UpdateBar({ checkSignal = 0, onRestart }: UpdateBarProps): React
   const dismissButton = (
     <button
       data-testid="update-dismiss"
-      onClick={dismiss}
+      onClick={view.kind === 'applied' ? dismissApplied : dismiss}
       className="px-2 py-0.5 text-blue-400 hover:text-blue-200 text-xs"
     >
       {tChrome('dialog.update.dismiss')}

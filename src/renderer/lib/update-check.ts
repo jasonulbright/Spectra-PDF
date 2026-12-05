@@ -123,6 +123,11 @@ export function barView(inputs: BarInputs): BarView {
   const { status, prefs, manual, dismissedPhase, showLastApply, failedFrom } = inputs;
   const phase = status?.phase ?? 'idle';
   const hidden = dismissedPhase !== null && dismissedPhase === phase;
+  const last = status?.lastApply;
+  // A failed apply leaves its version available, so that state must not replace the message.
+  if (showLastApply && manual === null && phase === 'available' && last?.outcome === 'failed' && last.version === status?.version) {
+    return { kind: 'applied', outcome: last.outcome, version: last.version };
+  }
   if (status && !hidden) {
     switch (phase) {
       case 'downloading':
