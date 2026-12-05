@@ -68,6 +68,49 @@ function Test-PortableExecutable {
     }
 }
 
+# Names the members of a zip-format file that are native images. A file without
+# the zip signature yields nothing; a zip that cannot be read is an error.
+function Get-ArchivedPortableExecutables {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        $magic = New-Object byte[] 4
+        if ($stream.Read($magic, 0, 4) -ne 4) { return }
+        if (-not ($magic[0] -eq 0x50 -and $magic[1] -eq 0x4B -and $magic[2] -eq 3 -and $magic[3] -eq 4)) { return }
+    } finally {
+        $stream.Dispose()
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    try {
+        $archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
+    } catch {
+        throw "Cannot read the archive '$Path': $($_.Exception.Message)"
+    }
+    try {
+        foreach ($entry in $archive.Entries) {
+            if ($entry.Length -lt 68) { continue }
+            $content = $entry.Open()
+            try {
+                $head = New-Object byte[] 4096
+                $length = 0
+                while ($length -lt $head.Length) {
+                    $read = $content.Read($head, $length, $head.Length - $length)
+                    if ($read -le 0) { break }
+                    $length += $read
+                }
+            } finally {
+                $content.Dispose()
+            }
+            if ($length -lt 68 -or $head[0] -ne 0x4D -or $head[1] -ne 0x5A) { continue }
+            $offset = [System.BitConverter]::ToInt32($head, 0x3C)
+            if ($offset -lt 64 -or $offset -gt ($length - 4)) { continue }
+            if ([System.BitConverter]::ToUInt32($head, $offset) -eq 0x00004550) { $entry.FullName }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
 function Get-PortableExecutableFiles {
     param([Parameter(Mandatory = $true)][string]$Root)
     if (-not (Test-Path -LiteralPath $Root -PathType Container)) {

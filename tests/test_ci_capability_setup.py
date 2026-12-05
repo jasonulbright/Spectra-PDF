@@ -3192,6 +3192,37 @@ def test_native_resource_signing_is_local_noop_and_signature_audit_fails_closed(
     assert "_core.pyd" in audit.stderr
 
 
+@pytest.mark.skipif(not shutil.which("powershell"), reason="needs Windows PowerShell")
+def test_signature_audit_rejects_unsigned_packages_and_archived_images(tmp_path: Path) -> None:
+    """App packages are verified, and an image inside an archive fails the gate."""
+    import struct
+    import zipfile
+
+    payload = bytearray(128)
+    payload[:2] = b"MZ"
+    struct.pack_into("<I", payload, 0x3C, 64)
+    payload[64:68] = b"PE\0\0"
+    root = tmp_path / "tree"
+    (root / "shell").mkdir(parents=True)
+    (root / "app.exe").write_bytes(payload)
+    with zipfile.ZipFile(root / "shell" / "verbs.msix", "w") as package:
+        package.writestr("AppxManifest.xml", "<Package/>")
+    with zipfile.ZipFile(root / "library.jar", "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("native/hidden.bin", bytes(payload))
+        archive.writestr("notes.txt", "MZ is only text here " * 8)
+
+    audit = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+         str(ROOT / "scripts" / "audit-native-signatures.ps1"), "-Root", str(root)],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert audit.returncode != 0
+    report = "".join(audit.stderr.split())
+    assert "verbs.msix" in report
+    assert "library.jar::native/hidden.bin" in report
+    assert "notes.txt" not in report
+
+
 def test_release_workflows_audit_the_installed_native_payload_tree() -> None:
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "scripts/audit-native-signatures.ps1 -Root src-tauri/target/release/bundle/portable/tree.staging" in release
