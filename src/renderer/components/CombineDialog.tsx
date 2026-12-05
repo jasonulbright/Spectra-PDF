@@ -161,8 +161,17 @@ export function CombineDialog({
   // field a choice rather than a guess — and `get_page_count` is a pure read
   // on an EXTERNAL file, so it goes through callRaw (no gate, no queue line).
   const probedRef = useRef(new Set<string>());
+  // A probe outlives later list edits: its row is probed once, so a result
+  // dropped on an edit would never be asked for again. Only the dialog closing
+  // discards it.
+  const openRef = useRef(true);
   useEffect(() => {
-    let cancelled = false;
+    openRef.current = true;
+    return () => {
+      openRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
     const pending = rows.filter(
       (row) =>
         row.kind === 'pdf' &&
@@ -176,10 +185,10 @@ export function CombineDialog({
       for (const row of pending) {
         try {
           const info = (await callRaw('get_page_count', { file: row.path })) as { pages: number };
-          if (cancelled) return;
+          if (!openRef.current) return;
           setRows((prev) => setRowPageCount(prev, row.id, info.pages));
         } catch (err) {
-          if (cancelled) return;
+          if (!openRef.current) return;
           // An unreadable PDF is a REFUSED row, not a row with no count —
           // otherwise it sits there looking fine until the run fails.
           setRows((prev) =>
@@ -188,9 +197,6 @@ export function CombineDialog({
         }
       }
     })();
-    return () => {
-      cancelled = true;
-    };
   }, [rows, callRaw]);
 
   const blockerKey = combineBlocker(rows, target, destination);

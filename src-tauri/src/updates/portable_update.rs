@@ -373,6 +373,33 @@ fn retried(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()>
     }
 }
 
+/// Preparation runs while the app stays usable, so it can wait out a scanner
+/// that still reads the new tree.
+pub(super) const STAGE_PUBLISH_PATIENCE: Duration = Duration::from_secs(60);
+
+/// Publishes a finished folder by rename. Windows refuses the rename while any
+/// process holds a file inside it, and a scanner can hold a freshly written or
+/// freshly executed tree for several seconds. Only a refusal of that kind is
+/// retried, until `patience` is used up.
+pub(super) fn publish_folder(from: &Path, to: &Path, patience: Duration) -> std::io::Result<()> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let deadline = std::time::Instant::now() + patience;
+    let mut pause = Duration::from_millis(100);
+    loop {
+        match fs::rename(from, to) {
+            Err(error)
+                if matches!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION))
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_secs(2));
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
 /// A rename that never replaces: a scanner or indexer briefly holding a fresh
 /// file is waited out a bounded number of times.
 fn move_entry(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -809,7 +836,7 @@ pub fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), Str
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("Cannot write {}: {e}", temp.display()))?;
     drop(file);
-    fs::rename(&temp, path).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+    retried(|| fs::rename(&temp, path)).map_err(|e| format!("Cannot write {}: {e}", path.display()))
 }
 
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {

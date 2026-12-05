@@ -158,6 +158,14 @@ describe('File Explorer verbs', () => {
     expect(await names('[data-testid="combine-row-name"]')).toEqual(['a-scan.png', 'b-doc.pdf']);
     expect(await $('[data-testid="combine-target-new"]').isSelected()).toBe(true);
 
+    // The PDF row's page count arrives from a cold engine and re-lays the
+    // dialog; a drag measured before it can miss its target.
+    // Only the PDF row has a count before the run; an image row has none.
+    await browser.waitUntil(
+      async () => (await $$('[data-testid="combine-row-pages"]').length) === 1,
+      { timeout: 30_000, timeoutMsg: 'the PDF page count never arrived' },
+    );
+
     // Drag the second row's grip above the first row's midpoint.
     const grips = await $$('[data-testid="combine-row-grip"]');
     const firstRow = (await $$('[data-testid="combine-row"]'))[0];

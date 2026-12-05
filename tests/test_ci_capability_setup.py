@@ -3192,6 +3192,100 @@ def test_native_resource_signing_is_local_noop_and_signature_audit_fails_closed(
     assert "_core.pyd" in audit.stderr
 
 
+@pytest.mark.skipif(not shutil.which("powershell"), reason="needs Windows PowerShell")
+def test_signature_audit_rejects_unsigned_packages_and_archived_images(tmp_path: Path) -> None:
+    """App packages are verified, and an image inside an archive fails the gate."""
+    import io
+    import struct
+    import zipfile
+
+    payload = bytearray(128)
+    payload[:2] = b"MZ"
+    struct.pack_into("<I", payload, 0x3C, 64)
+    payload[64:68] = b"PE\0\0"
+    root = tmp_path / "tree"
+    (root / "shell").mkdir(parents=True)
+    (root / "app.exe").write_bytes(payload)
+    with zipfile.ZipFile(root / "shell" / "verbs.msix", "w") as package:
+        package.writestr("AppxManifest.xml", "<Package/>")
+    with zipfile.ZipFile(root / "library.jar", "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("native/hidden.bin", bytes(payload))
+        archive.writestr("notes.txt", "MZ is only text here " * 8)
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w") as nested:
+        nested.writestr("deep.dll", bytes(payload))
+    with zipfile.ZipFile(root / "outer.zip", "w") as outer:
+        outer.writestr("inner.jar", inner.getvalue())
+    prefixed = io.BytesIO()
+    with zipfile.ZipFile(prefixed, "w") as tool:
+        tool.writestr("tool.pyd", bytes(payload))
+    (root / "tool.pyz").write_bytes(b"#!/usr/bin/env python\n" + prefixed.getvalue())
+    far = bytearray(6000)
+    far[:2] = b"MZ"
+    struct.pack_into("<I", far, 0x3C, 5000)
+    far[5000:5004] = b"PE\0\0"
+    with zipfile.ZipFile(root / "far.zip", "w", zipfile.ZIP_DEFLATED) as distant:
+        distant.writestr("far.bin", bytes(far))
+    with zipfile.ZipFile(root / "clean.zip", "w") as clean:
+        clean.writestr("readme.txt", "no native image " * 8)
+    plain = io.BytesIO()
+    with zipfile.ZipFile(plain, "w") as padded:
+        padded.writestr("padded.dll", bytes(payload))
+    (root / "padded.zip").write_bytes(plain.getvalue() + bytes(512))
+    with zipfile.ZipFile(root / "wrapper.zip", "w") as wrapper:
+        wrapper.writestr("inner.pyz", b"#!/usr/bin/env python\n" + prefixed.getvalue())
+    with zipfile.ZipFile(root / "many.zip", "w") as many:
+        for index in range(65600):
+            many.writestr(f"empty/{index}", b"")
+    many_bytes = (root / "many.zip").read_bytes()
+    (root / "many.pyz").write_bytes(b"#!/usr/bin/env python\n" + many_bytes)
+
+    audit = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+         str(ROOT / "scripts" / "audit-native-signatures.ps1"), "-Root", str(root)],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert audit.returncode != 0
+    report = "".join(audit.stderr.split())
+    assert "verbs.msix" in report
+    assert "library.jar::native/hidden.bin" in report
+    assert "outer.zip::inner.jar::deep.dll" in report
+    assert "tool.pyz::tool.pyd" in report
+    assert "far.zip::far.bin" in report
+    assert "notes.txt" not in report
+    assert "clean.zip" not in report
+    assert "padded.zip::padded.dll" in report
+    assert "wrapper.zip::inner.pyz::tool.pyd" in report
+    assert "many." not in report
+    assert "Cannotreadthearchive" not in report
+
+
+@pytest.mark.skipif(not shutil.which("powershell"), reason="needs Windows PowerShell")
+def test_signature_audit_fails_on_a_damaged_archive(tmp_path: Path) -> None:
+    import struct
+    import zipfile
+
+    payload = bytearray(128)
+    payload[:2] = b"MZ"
+    struct.pack_into("<I", payload, 0x3C, 64)
+    payload[64:68] = b"PE\0\0"
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "app.exe").write_bytes(payload)
+    with zipfile.ZipFile(root / "cut.zip", "w") as archive:
+        archive.writestr("a.txt", "text " * 20)
+    whole = (root / "cut.zip").read_bytes()
+    (root / "cut.zip").write_bytes(whole[:-10])
+
+    audit = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+         str(ROOT / "scripts" / "audit-native-signatures.ps1"), "-Root", str(root)],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert audit.returncode != 0
+    assert "Cannotreadthearchive" in "".join(audit.stderr.split())
+
+
 def test_release_workflows_audit_the_installed_native_payload_tree() -> None:
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "scripts/audit-native-signatures.ps1 -Root src-tauri/target/release/bundle/portable/tree.staging" in release

@@ -20,7 +20,7 @@ import {
   waitForDisplayedSelector,
   waitForHarness,
 } from '../support/harness.js';
-import { SESSION_FILE, STARTUP_FILE } from '../support/app-data.js';
+import { APP_BINARY, SESSION_FILE, STARTUP_FILE } from '../support/app-data.js';
 
 /**
  * An app Exit that nobody cancels, and the launch that reads what it left.
@@ -90,24 +90,29 @@ function stagingLeftovers(): string[] {
   return readdirSync(dir).filter((n) => /^session\.json\..*\.tmp$/i.test(n));
 }
 
-function appIsRunning(): boolean {
-  const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq spectrapdf.exe', '/NH'], {
-    encoding: 'utf-8',
-  });
-  return out.toLowerCase().includes('spectrapdf.exe');
-}
-
-/** The PIDs of every running app process. */
+/** The PIDs of processes running the exact E2E binary, not another installed
+ * Spectra PDF copy that happens to share its image name. */
 function runningAppPids(): Set<number> {
-  const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq spectrapdf.exe', '/FO', 'CSV', '/NH'], {
+  // Redirected Windows PowerShell output uses the OEM code page unless set, so
+  // a non-ASCII checkout path would never match.
+  const query =
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ' +
+    'Get-CimInstance Win32_Process -Filter "Name=\'spectrapdf.exe\'" | ' +
+    'ForEach-Object { "$($_.ProcessId)`t$($_.ExecutablePath)" }';
+  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], {
     encoding: 'utf-8',
   });
   const pids = new Set<number>();
+  const expected = resolve(APP_BINARY).toLowerCase();
   for (const line of out.split(/\r?\n/)) {
-    const row = /^"spectrapdf\.exe","(\d+)"/i.exec(line.trim());
-    if (row) pids.add(Number(row[1]));
+    const row = /^(\d+)\t(.+)$/.exec(line.trim());
+    if (row && resolve(row[2]).toLowerCase() === expected) pids.add(Number(row[1]));
   }
   return pids;
+}
+
+function appIsRunning(): boolean {
+  return runningAppPids().size > 0;
 }
 
 /** Remove the staging files of processes that no longer run. A running

@@ -68,6 +68,144 @@ function Test-PortableExecutable {
     }
 }
 
+# Fills $Count bytes from $Position of a seekable stream, or returns nothing.
+function Read-StreamAt {
+    param([System.IO.Stream]$Stream, [long]$Position, [int]$Count)
+    if ($Position -lt 0 -or $Position + $Count -gt $Stream.Length) { return }
+    $Stream.Position = $Position
+    $bytes = New-Object byte[] $Count
+    $length = 0
+    while ($length -lt $Count) {
+        $read = $Stream.Read($bytes, $length, $Count - $length)
+        if ($read -le 0) { return }
+        $length += $read
+    }
+    return , $bytes
+}
+
+function Test-ZipRecord {
+    param([byte[]]$Bytes, [int]$At, [int]$Third, [int]$Fourth)
+    return $Bytes -and $Bytes[$At] -eq 0x50 -and $Bytes[$At + 1] -eq 0x4B -and
+        $Bytes[$At + 2] -eq $Third -and $Bytes[$At + 3] -eq $Fourth
+}
+
+# Returns where the zip data starts in a seekable stream that has other bytes in
+# front of it, or -1 when the stream holds no zip. The end record is searched
+# from the tail and counts only when a central directory sits where it says.
+function Get-ZipDataOffset {
+    param([Parameter(Mandatory = $true)][System.IO.Stream]$Stream)
+    if ($Stream.Length -lt 22) { return -1 }
+    $size = [int][Math]::Min([long]65557, $Stream.Length)
+    $base = $Stream.Length - $size
+    $tail = Read-StreamAt $Stream $base $size
+    # Latin-1 maps each byte to one character, so an ordinal string search finds
+    # the signature without a per-byte loop over every shipped file.
+    $text = [System.Text.Encoding]::GetEncoding(28591).GetString($tail)
+    foreach ($match in [regex]::Matches($text, 'PK\x05\x06', [System.Text.RegularExpressions.RegexOptions]::RightToLeft)) {
+        $at = $match.Index
+        if ($at + 22 -gt $size) { continue }
+        if ($at + 22 + [System.BitConverter]::ToUInt16($tail, $at + 20) -gt $size) { continue }
+        $directoryEnd = $base + $at
+        $directorySize = [long][System.BitConverter]::ToUInt32($tail, $at + 12)
+        $directoryOffset = [long][System.BitConverter]::ToUInt32($tail, $at + 16)
+        if (Test-ZipRecord (Read-StreamAt $Stream ($directoryEnd - 20) 4) 0 6 7) {
+            $directoryEnd -= 76
+            $wide = Read-StreamAt $Stream $directoryEnd 56
+            if (-not (Test-ZipRecord $wide 0 6 6)) { continue }
+            $directorySize = [System.BitConverter]::ToInt64($wide, 40)
+            $directoryOffset = [System.BitConverter]::ToInt64($wide, 48)
+        }
+        if ($directorySize -le 0 -or $directoryOffset -lt 0) { continue }
+        $directory = $directoryEnd - $directorySize
+        if (-not (Test-ZipRecord (Read-StreamAt $Stream $directory 4) 0 1 2)) { continue }
+        $start = $directory - $directoryOffset
+        if ($start -ge 0) { return $start }
+    }
+    return -1
+}
+
+# True when the first $Count bytes of $Stream can be read into $Buffer.
+function Read-StreamPrefix {
+    param([System.IO.Stream]$Stream, [System.IO.MemoryStream]$Buffer, [long]$Count)
+    $chunk = New-Object byte[] 4096
+    while ($Buffer.Length -lt $Count) {
+        $read = $Stream.Read($chunk, 0, [int][Math]::Min([long]$chunk.Length, $Count - $Buffer.Length))
+        if ($read -le 0) { return $false }
+        $Buffer.Write($chunk, 0, $read)
+    }
+    return $true
+}
+
+# Names the native images in a seekable stream that holds a zip. A stream that
+# starts as a zip is read whole, so damage is an error and trailing bytes do not
+# hide it. Any other stream is read from its end record, when it has one.
+function Get-ZipContainerExecutables {
+    param([System.IO.Stream]$Stream, [string]$Prefix, [int]$Depth)
+    if ($Depth -gt 8) { throw "archives are nested too deeply at '$Prefix'" }
+    $body = $Stream
+    if (-not (Test-ZipRecord (Read-StreamAt $Stream 0 4) 0 3 4)) {
+        $start = Get-ZipDataOffset -Stream $Stream
+        if ($start -lt 0) { return }
+        if ($start -gt 0) {
+            $body = [System.IO.MemoryStream]::new()
+            $Stream.Position = $start
+            $Stream.CopyTo($body)
+        }
+    }
+    $body.Position = 0
+    $archive = [System.IO.Compression.ZipArchive]::new($body, [System.IO.Compression.ZipArchiveMode]::Read, $true)
+    try {
+        foreach ($entry in $archive.Entries) {
+            if ($entry.Length -lt 22) { continue }
+            $content = $entry.Open()
+            $held = [System.IO.MemoryStream]::new()
+            try {
+                if (-not (Read-StreamPrefix $content $held 4)) { continue }
+                $bytes = $held.ToArray()
+                $image = $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A
+                $nested = (Test-ZipRecord $bytes 0 3 4) -or ($bytes[0] -eq 0x23 -and $bytes[1] -eq 0x21) -or
+                    $entry.Name -match '\.(zip|pyz|jar|whl|egg)$'
+                if ($image) {
+                    if ($entry.Length -lt 68 -or -not (Read-StreamPrefix $content $held 64)) { continue }
+                    $offset = [long][System.BitConverter]::ToInt32($held.ToArray(), 0x3C)
+                    if ($offset -lt 64 -or $offset -gt ($entry.Length - 4)) { continue }
+                    if (-not (Read-StreamPrefix $content $held ($offset + 4))) { continue }
+                    if ([System.BitConverter]::ToUInt32($held.GetBuffer(), [int]$offset) -eq 0x00004550) {
+                        "$Prefix$($entry.FullName)"
+                    }
+                } elseif ($nested) {
+                    $held.Position = $held.Length
+                    $content.CopyTo($held)
+                    Get-ZipContainerExecutables -Stream $held -Prefix "$Prefix$($entry.FullName)::" -Depth ($Depth + 1)
+                }
+            } finally {
+                $held.Dispose()
+                $content.Dispose()
+            }
+        }
+    } finally {
+        $archive.Dispose()
+        if (-not [object]::ReferenceEquals($body, $Stream)) { $body.Dispose() }
+    }
+}
+
+# Names the members of a zip-format file, nested archives included, that are
+# native images. A native image on disk is verified whole, so its appended data
+# is not opened. A zip that cannot be read is an error.
+function Get-ArchivedPortableExecutables {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (Test-PortableExecutable -Path $Path) { return }
+    Add-Type -AssemblyName System.IO.Compression
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        Get-ZipContainerExecutables -Stream $stream -Prefix "" -Depth 0
+    } catch {
+        throw "Cannot read the archive '$Path': $($_.Exception.Message)"
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Get-PortableExecutableFiles {
     param([Parameter(Mandatory = $true)][string]$Root)
     if (-not (Test-Path -LiteralPath $Root -PathType Container)) {

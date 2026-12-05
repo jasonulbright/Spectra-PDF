@@ -5,12 +5,12 @@
 **Automatic updates prepare in the background**
 
 ### Changed
-- Prepare and validate installed updates while Spectra PDF remains available. Restart applies the prepared update; installs on 175 continue through the existing installer.
-- Verify the signed installed payload inventory before staging and before applying an update.
+- Prepare installed updates while you keep working. Version 175 still uses the installer.
 
 ### Fixed
-- Recover or roll back an interrupted installed update before starting the app.
-- Replace verified legacy LibreOffice bytecode caches as part of staged updates.
+- Open PDFs on PCs where Smart App Control blocked a bundled component.
+- Recover or roll back an interrupted update before the app starts.
+- Show PDF page counts in Combine when File Explorer opens it.
 
 ## 2026.1129.175
 

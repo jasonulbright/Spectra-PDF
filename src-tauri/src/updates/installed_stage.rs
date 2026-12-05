@@ -263,7 +263,7 @@ pub fn prepare_package(
         copy_verified_uninstaller(uninstaller, uninstaller_signature_text, &layout.staging, new_version, key)?;
         let estimated_size_kib = tree_size_kib(&layout.staging);
         check(&layout.staging, new_version)?;
-        fs::rename(&layout.staging, &layout.staged)
+        portable_update::publish_folder(&layout.staging, &layout.staged, portable_update::STAGE_PUBLISH_PATIENCE)
             .map_err(|e| format!("Cannot publish the prepared update: {e}"))?;
         if let Err(error) = portable_update::write_json(
             &layout.staged_record,
@@ -616,6 +616,29 @@ fn validate_python_312_bytecode(
 mod tests {
     use super::*;
     use base64::Engine;
+
+    #[cfg(windows)]
+    #[test]
+    fn stage_publish_waits_for_a_held_file_and_gives_up_after_its_patience() {
+        let temp = tempfile::tempdir().unwrap();
+        let from = temp.path().join("staging");
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("held.dll"), b"x").unwrap();
+        let to = temp.path().join("staged");
+
+        let held = fs::File::open(from.join("held.dll")).unwrap();
+        let refused = portable_update::publish_folder(&from, &to, Duration::from_millis(300));
+        assert!(refused.is_err(), "a folder with an open file cannot be published");
+        assert!(from.is_dir() && !to.exists());
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(held);
+        });
+        portable_update::publish_folder(&from, &to, Duration::from_secs(30)).unwrap();
+        release.join().unwrap();
+        assert!(to.join("held.dll").is_file() && !from.exists());
+    }
 
     #[test]
     fn staged_engine_diagnostic_is_bounded_and_contains_no_control_characters() {
