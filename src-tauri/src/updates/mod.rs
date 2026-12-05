@@ -681,8 +681,8 @@ fn report_system_apply(restored: &mut Restored, state: &Path, record: &Path, run
     let Some(system_last) = unseen_system_apply(state, record, running) else {
         return;
     };
-    remember_apply(state, &system_last);
     if restored.last.as_ref().is_some_and(|waiter| waiter_result_is_current(waiter, &system_last)) {
+        remember_apply(state, &system_last);
         return;
     }
     restored.last = Some(LastApplyStatus {
@@ -691,8 +691,18 @@ fn report_system_apply(restored: &mut Restored, state: &Path, record: &Path, run
     });
     if system_last.outcome == Outcome::Failed {
         restored.failed = Version::parse(&system_last.version);
-        let _ = settle_failed(&state.join(system::FAILED_FILE), restored.last.as_ref());
+        let _ = std::fs::create_dir_all(state);
+        let failed = state.join(system::FAILED_FILE);
+        let _ = settle_failed(&failed, restored.last.as_ref());
+        // A seen record no longer names its failed version, so it stays unseen
+        // until the account holds that version itself.
+        let held = portable_update::read_json::<FailedRecord>(&failed)
+            .is_some_and(|r| r.version == system_last.version);
+        if !held {
+            return;
+        }
     }
+    remember_apply(state, &system_last);
 }
 
 /// Writes the failed record for a failed last apply of a newer version, and
@@ -2315,6 +2325,22 @@ mod tests {
         assert_eq!(
             portable_update::read_json::<FailedRecord>(&state.join(system::FAILED_FILE)).map(|r| r.version),
             Some(FAILED_V.to_string())
+        );
+    }
+
+    #[test]
+    fn a_failure_the_account_cannot_record_stays_unseen() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let record = temp.path().join("last-apply.json");
+        std::fs::create_dir_all(state.join(system::FAILED_FILE)).unwrap();
+        last_apply(&record, Outcome::Failed, FAILED_V);
+        assert!(start_below(&state, &record).last.is_some());
+        assert!(!state.join(SEEN_APPLY_FILE).exists());
+        let running = Version::parse("2099.1001.159").unwrap();
+        assert_eq!(
+            failed_installed_version_in(&state, &state.join(system::FAILED_FILE), &record, running),
+            Version::parse(FAILED_V)
         );
     }
 
