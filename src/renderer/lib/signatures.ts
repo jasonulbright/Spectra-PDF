@@ -205,6 +205,20 @@ export function policyVerdict(sig: SignatureEntry): PolicyVerdict {
   return sig.policy_ok === false ? 'violates-policy' : 'within-policy';
 }
 
+/** The catalog key of the policy line under a signature, or null for none.
+ * A certified document shows every verdict but a pass. Without a
+ * certification there is no certification to name, but a change that goes
+ * beyond form filling, comments and signing (new page content, for one)
+ * still shows, because the status badge alone reads the same as a form fill. */
+export function policyLineKey(
+  sig: SignatureEntry,
+  certified: boolean,
+): (typeof POLICY_VERDICT_LABEL)[PolicyVerdict] | 'panel.sig.policyViolatedApproval' | null {
+  const verdict = policyVerdict(sig);
+  if (certified) return verdict === 'within-policy' ? null : POLICY_VERDICT_LABEL[verdict];
+  return verdict === 'violates-policy' ? 'panel.sig.policyViolatedApproval' : null;
+}
+
 export const SIGNATURE_KIND_LABEL = {
   approval: 'panel.sig.kindApproval',
   certification: 'panel.sig.kindCertification',

@@ -20,7 +20,7 @@ import {
   anchorRestrictionLabel,
   classifySignature,
   policyVerdict,
-  POLICY_VERDICT_LABEL,
+  policyLineKey,
   signatureKind,
   SIGNATURE_KIND_LABEL,
   SIGNATURE_STATUS_LABEL,
@@ -1052,6 +1052,7 @@ function SignatureCard({
   // The second axis, rendered BESIDE the status badge — never instead of it.
   const kind = signatureKind(sig);
   const verdict = policyVerdict(sig);
+  const policyLine = policyLineKey(sig, certified);
 
   return (
     <div
@@ -1076,12 +1077,12 @@ function SignatureCard({
           <span className={`px-2 py-0.5 text-[11px] rounded border ${badge.cls}`}>{badge.text}</span>
         </span>
       </div>
-      {certified && verdict !== 'within-policy' && (
+      {policyLine && (
         <div
           data-testid="signature-policy"
           className={`text-xs ${verdict === 'unjudged' ? 'text-amber-200/90' : 'text-red-300'}`}
         >
-          {tChrome(POLICY_VERDICT_LABEL[verdict])}
+          {tChrome(policyLine)}
         </div>
       )}
       {/* The field lock is a THIRD fact beside validity and the certification

@@ -490,7 +490,45 @@ def _unjudged(modification_level: str | None) -> dict:
     }
 
 
-def _policy_report(status, certification: dict) -> dict:
+#: The most page pairs the drift check compares before it calls the verdict
+#: unmade. Pairing a reordered document is quadratic in its page count.
+_DRIFT_PAIR_BUDGET = 250_000
+
+
+def _content_drifted(embedded) -> bool | None:
+    """Whether a page this signature covered now shows other content.
+
+    The signed revision is the file up to the end of the signature's byte
+    range. Its pages are paired with the current file's the way the
+    incremental transplant pairs them: a page added, removed, moved, rotated
+    or cropped still has its twin, but a page whose content or resources were
+    rewritten has none. None when the check cannot be made.
+    """
+    import io
+
+    import pikepdf
+
+    from engine.incremental import _plan_pages
+
+    try:
+        byte_range = [int(x) for x in embedded.byte_range]
+        end = byte_range[2] + byte_range[3]
+        stream = embedded.reader.stream
+        stream.seek(0)
+        data = stream.read()
+        with pikepdf.open(io.BytesIO(data[:end])) as signed, pikepdf.open(io.BytesIO(data)) as now:
+            if len(signed.pages) * len(now.pages) > _DRIFT_PAIR_BUDGET:
+                return None
+            try:
+                _plan_pages(signed, now)
+            except ValueError:
+                return True
+    except Exception:
+        return None
+    return False
+
+
+def _policy_report(status, certification: dict, embedded=None) -> dict:
     """Whether the changes since signing stay within the document's own
     certification policy.
 
@@ -501,7 +539,21 @@ def _policy_report(status, certification: dict) -> dict:
     level = status.modification_level
     modification_level = level.name if level is not None else None
     if not certification["certified"]:
-        # No certification policy is in force, so there is nothing to violate.
+        # No certification policy is in force, so page structure and page
+        # geometry may change freely after an approval signature. What may not
+        # change is what a signed page shows: the difference analysis rates
+        # both "OTHER", so the pages themselves are compared. A replaced
+        # content stream behind intact signed bytes is a violation, not a pass.
+        if modification_level == "OTHER" and embedded is not None:
+            drifted = _content_drifted(embedded)
+            if drifted is None:
+                return _unjudged(modification_level)
+            if drifted:
+                return {
+                    "policy_ok": False,
+                    "policy_judged": True,
+                    "modification_level": modification_level,
+                }
         return {
             "policy_ok": True,
             "policy_judged": True,
@@ -628,7 +680,7 @@ def _verify_one(embedded, sources: "_TrustSources | None" = None,
         # never folded into either.
         "lock": _signature_lock(embedded),
         "lock_violation": _lock_violation(status),
-        **_policy_report(status, certification),
+        **_policy_report(status, certification, embedded),
     }
 
 
@@ -755,8 +807,13 @@ def verify_signatures(
             "error": certification["error"],
         },
         "summary": {
-            # Every signature is both crypto-valid AND covers intact bytes.
-            "all_valid": bool(signatures) and all(s["valid"] and s["intact"] for s in signatures),
+            # Every signature is crypto-valid, covers intact bytes, and no
+            # judged change since signing falls outside what it permits: intact
+            # bytes followed by replaced page content is not a valid document.
+            "all_valid": bool(signatures) and all(
+                s["valid"] and s["intact"] and s.get("policy_ok") is not False
+                for s in signatures
+            ),
             "any_modified_after_signing": any(s["modified_after_signing"] for s in signatures),
             # True only when an anchor set was actually in force — otherwise
             # every signature is trivially untrusted and "not verified" would
