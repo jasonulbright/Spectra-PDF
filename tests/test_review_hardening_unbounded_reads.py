@@ -208,3 +208,95 @@ def test_an_ordinary_attachment_still_extracts(tmp_dir):
     assert extract_attachment(src, "a.txt", out)["size"] == 5000
     with open(out, "rb") as handle:
         assert handle.read() == b"hello" * 1000
+
+
+def _image(pdf, color_space, width=4000, height=4000):
+    image = pdf.make_stream(zlib.compress(b"\x00" * 1024))
+    image.Type = Name.XObject
+    image.Subtype = Name.Image
+    image.Width = width
+    image.Height = height
+    image.ColorSpace = color_space
+    image.BitsPerComponent = 8
+    image.Filter = Name.FlateDecode
+    return image
+
+
+def test_an_image_size_counts_every_colorant():
+    from engine.mrc_classify import image_too_large
+
+    pdf = pikepdf.new()
+    tint = pdf.make_stream(b"{}")
+    tint.FunctionType = 4
+    tint.Domain = Array([0, 1] * 8)
+    tint.Range = Array([0, 1] * 4)
+    eight = Array([Name(f"/Ink{i}") for i in range(8)])
+    devicen = Array([Name.DeviceN, eight, Name.DeviceCMYK, tint])
+    icc = pdf.make_stream(b"")
+    icc.N = 8
+    icc_eight = Array([Name.ICCBased, icc])
+    # 8,000 x 8,000 is under the pixel budget; at eight samples a pixel it is
+    # far over the byte budget, and at four it was not.
+    assert image_too_large(_image(pdf, devicen, 8000, 8000))
+    assert image_too_large(_image(pdf, icc_eight, 8000, 8000))
+    assert not image_too_large(_image(pdf, Name.DeviceRGB, 8000, 8000))
+    assert not image_too_large(_image(pdf, Name.DeviceCMYK, 8000, 8000))
+
+
+def test_the_classifier_refuses_a_devicen_or_many_component_page_image(tmp_dir):
+    from engine.mrc_classify import _image_refusal
+
+    pdf = pikepdf.new()
+    tint = pdf.make_stream(b"{}")
+    devicen = Array([Name.DeviceN, Array([Name.Cyan, Name.Spot]), Name.DeviceCMYK, tint])
+    assert "DeviceN" in _image_refusal(_image(pdf, devicen))
+    icc = pdf.make_stream(b"")
+    icc.N = 6
+    assert "more than four" in _image_refusal(_image(pdf, Array([Name.ICCBased, icc])))
+    assert _image_refusal(_image(pdf, Name.DeviceRGB)) is None
+    assert _image_refusal(_image(pdf, Name.DeviceCMYK)) is None
+
+
+# ── XFA datasets and catalog XMP are read only within a bound ──────────────
+
+
+def test_an_xfa_datasets_bomb_is_unreadable_not_inflated(monkeypatch):
+    import engine.forms as forms
+
+    monkeypatch.setattr(forms, "MAX_DATASETS_BYTES", 1 << 20)
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    datasets = pdf.make_stream(b"")
+    datasets.write(_deflate(8 << 20), filter=Name.FlateDecode)
+    pdf.Root.AcroForm = Dictionary(
+        Fields=Array([]), XFA=Array([String("datasets"), datasets])
+    )
+    stream, packet = forms._open_datasets(pdf)
+    assert stream is not None
+    assert packet is None
+
+
+def test_a_catalog_xmp_bomb_is_an_unreadable_claim(monkeypatch):
+    import engine.pdf_save as pdf_save
+
+    monkeypatch.setattr(pdf_save, "MAX_XMP_BYTES", 1 << 20)
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    meta = pdf.make_stream(b"")
+    meta.write(_deflate(8 << 20), filter=Name.FlateDecode)
+    pdf.Root.Metadata = meta
+    assert pdf_save.pdfa_claim(pdf) == pdf_save.UNREADABLE
+
+
+def test_an_ordinary_catalog_xmp_still_reads_its_claim():
+    import engine.pdf_save as pdf_save
+
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    pdf.Root.Metadata = pdf.make_stream(
+        b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+        b'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        b'<rdf:Description xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/" '
+        b'pdfaid:part="2" pdfaid:conformance="B"/></rdf:RDF></x:xmpmeta>'
+    )
+    assert pdf_save.pdfa_claim(pdf) == 2

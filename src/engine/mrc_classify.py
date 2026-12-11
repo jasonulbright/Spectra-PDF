@@ -28,7 +28,9 @@ MAX_SCAN_PIXELS = 89_478_485
 
 # Samples per pixel by colour space, for the decoded-size estimate. A space not
 # listed counts as four, the most a page image this pass reads can carry.
-_COMPONENTS = {"/DeviceGray": 1, "/CalGray": 1, "/DeviceRGB": 3, "/CalRGB": 3, "/Lab": 3}
+_COMPONENTS = {
+    "/DeviceGray": 1, "/CalGray": 1, "/DeviceRGB": 3, "/CalRGB": 3, "/Lab": 3, "/DeviceCMYK": 4,
+}
 
 
 @dataclass
@@ -69,7 +71,44 @@ def _image_refusal(xobj, *, allow_bilevel: bool = False) -> str | None:
     cs = xobj.get("/ColorSpace")
     if cs is not None and isinstance(cs, pikepdf.Array) and len(cs) and token_text(cs[0]) == "/Indexed":
         return "the page image uses an indexed color space"
+    if isinstance(cs, pikepdf.Array) and len(cs) and token_text(cs[0]) in ("/DeviceN", "/NChannel"):
+        return "the page image uses a DeviceN color space"
+    components = image_components(cs)
+    if components is not None and components > 4:
+        return "the page image has more than four color components"
     return None
+
+
+def image_components(cs) -> int | None:
+    """Samples per pixel of an image color space, or None when it cannot be
+    told. DeviceN, NChannel and ICCBased count exactly, so an image with more
+    than four colorants is never measured as four. A family this does not
+    know is counted as four, the most a decodable image space has."""
+    if cs is None:
+        return 1
+    if isinstance(cs, pikepdf.Array):
+        if not len(cs):
+            return None
+        family = token_text(cs[0])
+        if family == "/ICCBased":
+            try:
+                components = int(cs[1].get("/N"))
+            except (TypeError, ValueError, AttributeError, IndexError):
+                return None
+            return components if components > 0 else None
+        if family in ("/DeviceN", "/NChannel"):
+            try:
+                names = cs[1]
+                count = len(names) if isinstance(names, pikepdf.Array) else 0
+            except (IndexError, TypeError):
+                return None
+            return count if count > 0 else None
+        if family == "/Separation":
+            return 1
+        if family == "/Indexed":
+            return 1
+        return _COMPONENTS.get(family, 4)
+    return _COMPONENTS.get(token_text(cs), 4)
 
 
 def image_too_large(xobj) -> bool:
@@ -86,16 +125,13 @@ def image_too_large(xobj) -> bool:
         return True
     if width <= 0 or height <= 0:
         return True
-    cs = xobj.get("/ColorSpace")
-    if isinstance(cs, pikepdf.Array) and len(cs) and token_text(cs[0]) == "/ICCBased":
-        try:
-            components = int(cs[1].get("/N", 4))
-        except (TypeError, ValueError, AttributeError, IndexError):
-            components = 4
-    else:
-        components = _COMPONENTS.get(token_text(cs) if cs is not None else "/DeviceGray", 4)
+    components = image_components(xobj.get("/ColorSpace"))
+    if components is None:
+        # A DeviceN or ICC space whose count cannot be read cannot be
+        # decoded either.
+        return True
     pixels = width * height
-    sample_bytes = pixels * max(1, min(components, 4)) * max(1, (bpc + 7) // 8)
+    sample_bytes = pixels * components * max(1, (bpc + 7) // 8)
     return pixels > MAX_SCAN_PIXELS or sample_bytes > MAX_SCAN_PIXELS * 3
 
 

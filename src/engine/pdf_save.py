@@ -100,6 +100,11 @@ def _part_from_tree(text: str):
     return None
 
 
+# The largest catalog XMP packet `pdfa_claim` decodes. A larger or uncountable
+# one is UNREADABLE, which callers already treat as a claim.
+MAX_XMP_BYTES = 16 * 1024 * 1024
+
+
 def pdfa_claim(pdf):
     """The document's PDF/A part claim: an int, `ABSENT`, or `UNREADABLE`.
 
@@ -108,10 +113,16 @@ def pdfa_claim(pdf):
     Callers that relax a constraint on the strength of "not PDF/A" must treat
     it as a claim, not as its absence.
     """
+    from engine.pdf_fonts import decoded_within
+
     try:
         meta = pdf.Root.get("/Metadata")
         if meta is None:
             return ABSENT
+        # Read only a packet whose decoded size is known to be bounded: this
+        # runs on every save, and an XMP stream is a few kilobytes.
+        if decoded_within(meta, MAX_XMP_BYTES) is not True:
+            return UNREADABLE
         raw = bytes(meta.read_bytes())
     except Exception:
         return UNREADABLE

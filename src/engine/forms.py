@@ -43,6 +43,7 @@ from engine.default_fonts import release_form
 from engine.afscript import recognize
 from engine.content_walk import IDENTITY, as_matrix, bbox_of_corners_under_matrix
 from engine.document_js import decode_js
+from engine.pdf_fonts import decoded_within
 from engine.fieldmdp import lock_of_field_dict, locked_fields
 from engine.inplace import is_same_file, staged_write, write_bytes_staged
 from engine.pdf_metrics import (
@@ -95,6 +96,10 @@ def _has_xfa(pdf: pikepdf.Pdf) -> bool:
     return acro is not None and "/XFA" in acro
 
 
+# The largest XFA datasets packet the form reader decodes.
+MAX_DATASETS_BYTES = 64 * 1024 * 1024
+
+
 def _open_datasets(pdf: pikepdf.Pdf):
     """(the stream carrying the datasets packet, its parsed form), or (None, None).
 
@@ -105,6 +110,10 @@ def _open_datasets(pdf: pikepdf.Pdf):
     if stream is None:
         return None, None
     try:
+        # A packet whose decoded size cannot be bounded is reported as
+        # unreadable rather than inflated into memory.
+        if decoded_within(stream, MAX_DATASETS_BYTES) is not True:
+            return stream, None
         return stream, xfa_datasets.DatasetsPacket(stream.read_bytes())
     except Exception:
         return stream, None
