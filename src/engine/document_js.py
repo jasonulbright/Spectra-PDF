@@ -22,6 +22,7 @@ import pikepdf
 from engine.credentials import open_pdf
 from engine.inplace import is_same_file, staged_write
 from engine.incremental import signature_outcome, signature_policy_of_pdf
+from engine.pdf_fonts import decoded_within
 from engine.pdf_save import save_pdf
 from engine.pdf_tree import token_text
 
@@ -30,6 +31,29 @@ from engine.pdf_tree import token_text
 # UTF-16BE+BOM so Unicode scripts round-trip and conforming readers decode them.
 _BOM_BE = b"\xfe\xff"
 _BOM_LE = b"\xff\xfe"
+
+# The most decoded bytes one `/JS` stream may hold before it is treated as
+# present but unreadable. The script editor's own limit is 2,000,000 bytes of
+# UTF-16 for every script together, so no script it could save is refused here;
+# a few hundred kilobytes of Flate data that inflates to gigabytes is.
+MAX_SCRIPT_BYTES = 2 * 1024 * 1024
+
+
+def _script_bytes(stream) -> bytes | None:
+    """The decoded bytes of a `/JS` stream, or None when they run past
+    `MAX_SCRIPT_BYTES` or cannot be read.
+
+    The size is measured layer by layer BEFORE the stream is decoded for real,
+    because a decode is one native allocation of whatever the filters produce.
+    A script under a filter whose output cannot be counted as it is produced
+    is unreadable rather than decoded unbounded."""
+    if decoded_within(stream, MAX_SCRIPT_BYTES) is not True:
+        return None
+    try:
+        decoded = bytes(stream.read_bytes())
+    except Exception:
+        return None
+    return decoded if len(decoded) <= MAX_SCRIPT_BYTES else None
 
 
 def decode_js(action) -> str | None:
@@ -43,7 +67,11 @@ def decode_js(action) -> str | None:
         # pikepdf applies the text-string rules (UTF-16 BOM detection).
         return str(js)
     if isinstance(js, pikepdf.Stream):
-        raw = bytes(js.read_bytes())
+        raw = _script_bytes(js)
+        if raw is None:
+            # Present but unreadable: an empty script is one nothing runs and
+            # every caller already reports as a script it does not run.
+            return ""
         if raw.startswith(_BOM_BE):
             return raw[2:].decode("utf-16-be", "replace")
         if raw.startswith(_BOM_LE):
@@ -144,7 +172,10 @@ def _editable_scripts(pdf) -> list[dict]:
                     raise _IncompleteScripts
                 js = action.get("/JS")
                 if isinstance(js, pikepdf.Stream):
-                    text = _strict_text(bytes(js.read_bytes()))
+                    body = _script_bytes(js)
+                    if body is None:
+                        raise _IncompleteScripts
+                    text = _strict_text(body)
                 elif isinstance(js, pikepdf.String):
                     data = bytes(js)
                     if data.startswith((_BOM_BE, _BOM_LE, b"\xef\xbb\xbf")):

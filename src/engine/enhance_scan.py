@@ -83,6 +83,7 @@ from .mrc import (
     sauvola_ink,
     segment,
 )
+from .mrc_classify import image_too_large
 from .page_images import _walk_placements, replace_placement_with_layers
 from .redact import IDENTITY, _lookup_xobject, _resolve_resources
 from .ipc import raise_if_cancelled
@@ -222,6 +223,10 @@ def _lift(pdf, page, candidate: _Candidate) -> tuple[Image.Image | None, str]:
     if xobj is None:
         return None, ""
     filt = _filter_name(xobj)
+    # The decode is one allocation of whatever the dictionary declares, so the
+    # declared size is checked first; the rasterizer is resolution-capped.
+    if image_too_large(xobj):
+        return None, filt
     try:
         im = pikepdf.PdfImage(xobj).as_pil_image()
     except Exception:

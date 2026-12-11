@@ -5,6 +5,7 @@ a portfolio member, a bookmark title — shares this rule, so a name that lands
 on one path lands the same way on the other.
 """
 
+import unicodedata
 from pathlib import Path
 
 # Characters Windows refuses in a name, plus both path separators. A name is
@@ -19,6 +20,12 @@ _RESERVED_STEMS = frozenset(
     | {f"LPT{d}" for d in range(1, 10)}
 )
 
+# Directional overrides and isolates (U+200E, U+200F, U+202A-U+202E,
+# U+2066-U+2069) are format characters, so the category test below removes
+# them: a right-to-left override can make `invoice\u202efdp.exe` display as
+# `invoiceexe.pdf` in a file manager.
+_INVISIBLE_CATEGORIES = frozenset({"Cc", "Cf"})
+
 # Leaves room under the 255-byte component limit for an extension and a
 # de-duplication suffix.
 MAX_NAME_LEN = 120
@@ -29,17 +36,24 @@ def safe_file_name(raw: str, fallback: str = "untitled") -> str:
 
     Trailing dots and surrounding whitespace go: Windows strips them when the
     file is created, so a name that ends in one is not the name that lands.
+    Other control and format characters are dropped outright: they are never
+    visible, and a direction override among them disguises the extension.
     """
     cleaned = "".join(
-        "_" if (ch in ILLEGAL_NAME_CHARS or ord(ch) < 0x20) else ch for ch in (raw or "")
+        "_" if (ch in ILLEGAL_NAME_CHARS or ord(ch) < 0x20) else ch
+        for ch in (raw or "")
+        if ord(ch) < 0x20 or unicodedata.category(ch) not in _INVISIBLE_CATEGORIES
     ).strip()
     while cleaned.endswith("."):
         cleaned = cleaned[:-1].rstrip()
     cleaned = cleaned[:MAX_NAME_LEN].strip()
     if not cleaned:
         return fallback
-    if Path(cleaned).stem.upper() in _RESERVED_STEMS:
-        cleaned = cleaned + "_"
+    # Windows reserves the device name before the FIRST dot, whatever follows
+    # it: `COM1.tar.gz` is the serial port, though its stem is `COM1.tar`.
+    head, dot, rest = cleaned.partition(".")
+    if head.rstrip().upper() in _RESERVED_STEMS:
+        cleaned = head.rstrip() + "_" + dot + rest
     return cleaned
 
 

@@ -37,7 +37,7 @@ import pikepdf
 from engine.credentials import open_pdf
 from pikepdf import Dictionary, Name
 
-from engine.attachments import _save, list_attachments
+from engine.attachments import _save, embedded_file_bytes, list_attachments
 from engine.fs_names import safe_file_name, unique_name, unique_path
 from engine.inplace import is_same_file
 from engine.pdf_metrics import text_width_em
@@ -162,7 +162,7 @@ def extract_member_to_dir(file: str, name: str, dest_dir: str) -> dict:
     with open_pdf(file) as pdf:
         if name not in pdf.attachments:
             raise ValueError(f"no member named {name!r}")
-        data = pdf.attachments[name].get_file().read_bytes()
+        data = embedded_file_bytes(pdf.attachments[name])
 
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)

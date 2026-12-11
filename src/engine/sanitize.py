@@ -33,7 +33,8 @@ from pikepdf import Name
 
 from engine.default_fonts import release_form
 from engine.docmdp import certification_of_pdf
-from engine.inplace import is_same_file, staged_write
+from engine.inplace import staged_write
+from engine.pdf_fonts import bounded_read
 from engine.pdf_save import save_pdf
 from engine.sanitize_content import analyze_page, off_ocg_set
 from engine.pdf_tree import token_text
@@ -69,11 +70,26 @@ FREE_FROM_SAVE = frozenset({"prior_revisions", "unreferenced_objects"})
 # offers them pre-selected.
 COSTLY = frozenset({"form_fields", "attached_structure"})
 
-# The action types that are not navigation: each can reach outside the
-# document or run something.
-NON_LINK_ACTIONS = frozenset(
-    {"/Launch", "/GoToR", "/SubmitForm", "/ImportData", "/URI", "/Movie", "/Sound", "/RichMedia"}
+# The action types that only move within the document or change what it
+# shows. Every other type is reported under links_and_actions, because a new or
+# unfamiliar type is exactly the one a block list misses: `/RichMediaExecute`,
+# `/GoToE` and `/Rendition` each reach outside the document or play something.
+# `/JavaScript` is its own category and is not counted twice.
+HARMLESS_ACTIONS = frozenset(
+    {"/GoTo", "/Named", "/Thread", "/SetOCGState", "/Trans", "/ResetForm", "/Hide"}
 )
+
+# The most distinct actions one chain may hold, and the most action visits one
+# detector or remover makes across every chain it walks. A chain is a graph:
+# `/Next` arrays may repeat and share entries, so a walk that follows every
+# path does exponential work on a few objects. Past either bound the category
+# is reported unreadable rather than partly read.
+MAX_CHAIN_ACTIONS = 10_000
+MAX_ACTION_VISITS = 500_000
+
+# The most decoded bytes read from one embedded file to report its size. Past
+# it the size the file declares is reported instead.
+MAX_SIZE_READ = 64 * 1024 * 1024
 
 # Annotation subtypes that carry a comment rather than structure.
 MARKUP_SUBTYPES = frozenset(
@@ -149,6 +165,36 @@ def _reachable(pdf) -> set:
     return seen
 
 
+def _reachable_dicts(pdf):
+    """Every dictionary and stream the trailer can reach, each indirect object
+    once. Direct objects form a tree under their owner, so they cannot repeat.
+    Stream data is never read."""
+    seen: set = set()
+    stack = [pdf.trailer]
+    while stack:
+        obj = stack.pop()
+        try:
+            og = obj.objgen
+        except Exception:
+            og = None
+        if og is not None and og != (0, 0):
+            if og in seen:
+                continue
+            seen.add(og)
+        try:
+            if isinstance(obj, (pikepdf.Dictionary, pikepdf.Stream)):
+                yield obj
+                for key in obj.keys():
+                    try:
+                        stack.append(obj[key])
+                    except Exception:
+                        continue
+            elif isinstance(obj, pikepdf.Array):
+                stack.extend(list(obj))
+        except Exception:
+            continue
+
+
 class _Report:
     """Collects category rows and the unreadable channel. Every detector runs
     inside `record`, so a detector that raises costs its own category and
@@ -212,6 +258,14 @@ def _detect_metadata(pdf, page_numbers):
         if "/PieceInfo" in page:
             detail.append({"where": f"page {n}", "keys": ["private application data"]})
             count += 1
+    for owner in _object_metadata_owners(pdf):
+        label = _object_label(owner)
+        if "/Metadata" in owner:
+            detail.append({"where": label, "keys": ["XMP packet"]})
+            count += 1
+        if "/PieceInfo" in owner:
+            detail.append({"where": label, "keys": ["private application data"]})
+            count += 1
     if "/ID" in pdf.trailer:
         # A writer always emits a document identifier, so this surface cannot
         # go away; a full save mints a fresh pair and the identifier the file
@@ -222,6 +276,40 @@ def _detect_metadata(pdf, page_numbers):
         kept = getattr(pdf, "_spectra_preserve_encryption", False)
         detail.append({"where": "document identifier", "keys": ["ID"], "replaced": not kept})
     return count, detail, {}
+
+
+def _object_metadata_owners(pdf) -> list:
+    """Every reachable object other than the catalog and the pages that
+    carries its own XMP packet or private application data. Images, form
+    XObjects, fonts and structure elements may each hold one (ISO 32000-2
+    14.3.2, 14.5), and a packet on an image can name the file it was cut
+    from."""
+    skip = {pdf.Root.objgen}
+    for page in pdf.pages:
+        skip.add(page.obj.objgen)
+    owners = []
+    for obj in _reachable_dicts(pdf):
+        try:
+            og = obj.objgen
+        except Exception:
+            og = (0, 0)
+        if og in skip and og != (0, 0):
+            continue
+        if "/Root" in obj or token_text(obj.get("/Type", "")) == "/Catalog":
+            continue
+        if "/Metadata" in obj or "/PieceInfo" in obj:
+            owners.append(obj)
+    return owners
+
+
+def _object_label(obj) -> str:
+    kind = token_text(obj.get("/Subtype", "")) or token_text(obj.get("/Type", ""))
+    label = kind.lstrip("/") or "object"
+    try:
+        num = obj.objgen[0]
+    except Exception:
+        num = 0
+    return f"{label} {num}" if num else label
 
 
 def _filespec_routes(pdf, page_numbers) -> list:
@@ -244,9 +332,12 @@ def _filespec_routes(pdf, page_numbers) -> list:
         for k in ef.keys():
             stream = ef[k]
             if isinstance(stream, pikepdf.Stream):
-                try:
-                    size = max(size, len(stream.read_bytes()))
-                except Exception:
+                # Measured within a bound: the audit runs the moment a panel
+                # opens, and a short Flate stream can inflate to gigabytes.
+                data, _too_large = bounded_read(stream, MAX_SIZE_READ)
+                if data is not None:
+                    size = max(size, len(data))
+                else:
                     params = stream.get("/Params")
                     if isinstance(params, pikepdf.Dictionary) and "/Size" in params:
                         try:
@@ -285,11 +376,18 @@ def _filespec_routes(pdf, page_numbers) -> list:
                     if isinstance(asset, pikepdf.Dictionary):
                         note(asset, "rich media", page=n)
 
-    # Anything left is reachable from somewhere this walk does not name; it is
-    # still in the file, so it is still reported.
-    for obj in pdf.objects:
+    # Anything left is reachable from somewhere this walk does not name (an
+    # associated-files array, an action), or from nowhere at all; it is still
+    # in the file, so it is still reported. A file specification is known by
+    # its /EF entry: /Type /Filespec is optional (ISO 32000-2 Table 43), so a
+    # test on the type misses a payload that leaves it out. The reachable walk
+    # finds specifications held directly inside another object, which the
+    # object table does not list.
+    for obj in list(pdf.objects) + list(_reachable_dicts(pdf)):
         try:
-            if isinstance(obj, pikepdf.Dictionary) and str(obj.get("/Type", "")) == "/Filespec":
+            if isinstance(obj, pikepdf.Dictionary) and isinstance(
+                obj.get("/EF"), pikepdf.Dictionary
+            ):
                 note(obj, "elsewhere")
         except Exception:
             continue
@@ -394,6 +492,71 @@ def _detect_form_fields(pdf, page_numbers):
     return len(rows), rows, {"xfa": bool(has_xfa)}
 
 
+class _PacketTooLarge(Exception):
+    """An XFA packet that decodes past the XFA reader's own resource limit."""
+
+
+def _bounded_packet(stream) -> bytes:
+    """An XFA packet's bytes, measured as they decode: the XFA reader checks
+    the resource's size after each read, which bounds nothing for a short
+    Flate stream that inflates to gigabytes."""
+    from engine import xfa
+
+    data, _too_large = bounded_read(stream, xfa._MAX_RESOURCE_BYTES)
+    if data is None:
+        raise _PacketTooLarge
+    return data
+
+
+def _xfa_script_count(pdf) -> int | None:
+    """How many `<script>` elements the XML form (XFA) carries, or None when
+    it carries one this build cannot read.
+
+    XFA scripts run in a reader that honours the XML form exactly as action
+    scripts do, so they count as JavaScript. The resource is read through the
+    XFA module's bounded parser, with no document type, entities or network,
+    and the elements are found by namespace rather than by a byte search: a
+    prefix, an encoding or a split packet sequence spells the same element.
+    The data packet is the user's data and may name a field `script`, so it
+    is not counted."""
+    from engine import xfa
+
+    acro = _acroform(pdf)
+    if acro is None or acro.get("/XFA") is None:
+        return 0
+    shape, _entry, resource = xfa._checked_entry(acro, read_stream=_bounded_packet)
+    if shape or resource is None:
+        return None
+    count = 0
+    for element in resource.root.iter():
+        tag = element.tag
+        if not isinstance(tag, str) or not tag.startswith("{"):
+            continue
+        namespace, _, local = tag[1:].partition("}")
+        if (
+            local == "script"
+            and namespace.startswith("http://www.xfa.org/schema/")
+            and not namespace.startswith("http://www.xfa.org/schema/xfa-data/")
+        ):
+            count += 1
+    return count
+
+
+def _remove_xfa_scripts(pdf) -> int:
+    """Drop the XML form when it carries scripts, or when it cannot be read and
+    so cannot be shown to carry none. The AcroForm fields stay: they are the
+    form a reader without XFA already shows."""
+    count = _xfa_script_count(pdf)
+    if count == 0:
+        return 0
+    del pdf.Root["/AcroForm"]["/XFA"]
+    # The flag asks a reader to regenerate the pages from the XML form, which
+    # is gone (ISO 32000-2 Table 29).
+    if "/NeedsRendering" in pdf.Root:
+        del pdf.Root["/NeedsRendering"]
+    return count if count is not None else 1
+
+
 def _is_js_action(action) -> bool:
     """A JavaScript action, or a rendition action whose `/JS` script is its only
     operation (ISO 32000-2 Table 218: `/OP` is required when `/JS` is absent)."""
@@ -456,20 +619,79 @@ def _field_nodes(pdf):
             stack.extend((kid, name, depth + 1) for kid in kids)
 
 
-def _action_chain(action, depth: int = 0):
-    """An action and everything its /Next chains to."""
-    if not isinstance(action, pikepdf.Dictionary) or depth > 16:
-        return
-    yield action
+class _TooManyActions(Exception):
+    """An action graph larger than a walk will follow. Raised inside a
+    detector, it marks that category unreadable."""
+
+
+class _ActionBudget:
+    """Action visits left to one detector or remover, across every chain it
+    walks: a chain shared by many owners is walked once per owner."""
+
+    def __init__(self, limit: int = MAX_ACTION_VISITS):
+        self.left = limit
+
+    def charge(self) -> None:
+        self.left -= 1
+        if self.left < 0:
+            raise _TooManyActions(
+                f"the document's actions take more than {MAX_ACTION_VISITS} steps to walk"
+            )
+
+
+def _node_key(obj, keep: list):
+    """Identity of an action for a visited set. A direct object has no number,
+    so its wrapper is kept alive and keyed by identity instead."""
+    try:
+        if obj.is_indirect:
+            return obj.objgen
+    except Exception:
+        pass
+    keep.append(obj)
+    return ("direct", id(obj))
+
+
+def _next_entries(action) -> list:
     nxt = action.get("/Next")
     if isinstance(nxt, pikepdf.Dictionary):
-        yield from _action_chain(nxt, depth + 1)
-    elif isinstance(nxt, pikepdf.Array):
-        for entry in nxt:
-            yield from _action_chain(entry, depth + 1)
+        return [nxt]
+    if isinstance(nxt, pikepdf.Array):
+        return list(nxt)
+    return []
+
+
+def _action_chain(action, budget: _ActionBudget | None = None):
+    """An action and every action its /Next reaches, each one once.
+
+    Walked with a visited set rather than by recursion, because `/Next` may
+    repeat an entry or loop back; there is no depth limit, because a script
+    sixteen links down still runs. A chain past `MAX_CHAIN_ACTIONS` raises
+    rather than ending quietly, so the caller reports it unread."""
+    if not isinstance(action, pikepdf.Dictionary):
+        return
+    seen: set = set()
+    keep: list = []
+    stack = [action]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, pikepdf.Dictionary):
+            continue
+        key = _node_key(node, keep)
+        if key in seen:
+            continue
+        seen.add(key)
+        if len(seen) > MAX_CHAIN_ACTIONS:
+            raise _TooManyActions(
+                f"an action chain holds more than {MAX_CHAIN_ACTIONS} actions"
+            )
+        if budget is not None:
+            budget.charge()
+        yield node
+        stack.extend(reversed(_next_entries(node)))
 
 
 def _detect_javascript(pdf, page_numbers):
+    budget = _ActionBudget()
     rows: list = []
     names = pdf.Root.get("/Names")
     if isinstance(names, pikepdf.Dictionary) and isinstance(
@@ -478,13 +700,13 @@ def _detect_javascript(pdf, page_numbers):
         for name, action in pikepdf.NameTree(names["/JavaScript"]).items():
             if _carries_script(action):
                 rows.append({"site": "name_tree", "where": f"document script: {name}"})
-    for action in _action_chain(pdf.Root.get("/OpenAction")):
+    for action in _action_chain(pdf.Root.get("/OpenAction"), budget):
         if _carries_script(action):
             rows.append({"site": "open_action", "where": "open action"})
     catalog_aa = pdf.Root.get("/AA")
     if isinstance(catalog_aa, pikepdf.Dictionary):
         for key in sorted(catalog_aa.keys()):
-            for action in _action_chain(catalog_aa[key]):
+            for action in _action_chain(catalog_aa[key], budget):
                 if _carries_script(action):
                     rows.append(
                         {"site": "catalog_aa", "where": f"document action: {str(key).lstrip('/')}"}
@@ -494,7 +716,7 @@ def _detect_javascript(pdf, page_numbers):
         page_aa = page.get("/AA")
         if isinstance(page_aa, pikepdf.Dictionary):
             for key in sorted(page_aa.keys()):
-                for action in _action_chain(page_aa[key]):
+                for action in _action_chain(page_aa[key], budget):
                     if _carries_script(action):
                         rows.append(
                             {
@@ -513,7 +735,7 @@ def _detect_javascript(pdf, page_numbers):
             annot_aa = annot.get("/AA")
             if isinstance(annot_aa, pikepdf.Dictionary):
                 for key in sorted(annot_aa.keys()):
-                    for action in _action_chain(annot_aa[key]):
+                    for action in _action_chain(annot_aa[key], budget):
                         if _carries_script(action):
                             rows.append(
                                 {
@@ -522,13 +744,13 @@ def _detect_javascript(pdf, page_numbers):
                                     "where": f"{label} action: {str(key).lstrip('/')}",
                                 }
                             )
-            for action in _action_chain(annot.get("/A")):
+            for action in _action_chain(annot.get("/A"), budget):
                 if _carries_script(action):
                     rows.append(
                         {"site": "annotation_action", "page": n, "where": f"{label} action"}
                     )
     for item in _outline_items(pdf):
-        for action in _action_chain(item.get("/A")):
+        for action in _action_chain(item.get("/A"), budget):
             if _carries_script(action):
                 rows.append(
                     {"site": "outline_action", "where": f"bookmark {_text_of(item.get('/Title'))} action"}
@@ -537,11 +759,16 @@ def _detect_javascript(pdf, page_numbers):
         field_aa = field.get("/AA")
         if isinstance(field_aa, pikepdf.Dictionary):
             for key in sorted(field_aa.keys()):
-                for action in _action_chain(field_aa[key]):
+                for action in _action_chain(field_aa[key], budget):
                     if _carries_script(action):
                         rows.append(
                             {"site": "field_aa", "where": f"field {name} action: {str(key).lstrip('/')}"}
                         )
+    xfa_scripts = _xfa_script_count(pdf)
+    if xfa_scripts is None:
+        rows.append({"site": "xfa", "where": "XML form that could not be read"})
+    else:
+        rows.extend({"site": "xfa", "where": "XML form script"} for _ in range(xfa_scripts))
     return len(rows), rows, {}
 
 
@@ -604,6 +831,7 @@ def _link_target(pdf, annot) -> tuple:
 
 
 def _detect_links_and_actions(pdf, page_numbers):
+    budget = _ActionBudget()
     rows: list = []
     for n in page_numbers:
         page = pdf.pages[n - 1].obj
@@ -622,9 +850,9 @@ def _detect_links_and_actions(pdf, page_numbers):
                 if isinstance(annot_aa, pikepdf.Dictionary):
                     annot_actions += [annot_aa[key] for key in sorted(annot_aa.keys())]
                 for slot in annot_actions:
-                    for action in _action_chain(slot):
+                    for action in _action_chain(slot, budget):
                         kind = token_text(action.get("/S", ""))
-                        if kind in NON_LINK_ACTIONS:
+                        if _is_risky_action(action):
                             rows.append(
                                 {
                                     "page": n,
@@ -636,9 +864,9 @@ def _detect_links_and_actions(pdf, page_numbers):
         page_aa = page.get("/AA")
         if isinstance(page_aa, pikepdf.Dictionary):
             for key in sorted(page_aa.keys()):
-                for action in _action_chain(page_aa[key]):
+                for action in _action_chain(page_aa[key], budget):
                     kind = token_text(action.get("/S", ""))
-                    if kind in NON_LINK_ACTIONS:
+                    if _is_risky_action(action):
                         rows.append(
                             {
                                 "page": n,
@@ -647,9 +875,9 @@ def _detect_links_and_actions(pdf, page_numbers):
                                 "target": _text_of(action.get("/URI") or action.get("/F")),
                             }
                         )
-    for action in _action_chain(pdf.Root.get("/OpenAction")):
+    for action in _action_chain(pdf.Root.get("/OpenAction"), budget):
         kind = token_text(action.get("/S", ""))
-        if kind in NON_LINK_ACTIONS:
+        if _is_risky_action(action):
             rows.append(
                 {
                     "site": "open_action",
@@ -660,9 +888,9 @@ def _detect_links_and_actions(pdf, page_numbers):
     catalog_aa = pdf.Root.get("/AA")
     if isinstance(catalog_aa, pikepdf.Dictionary):
         for key in sorted(catalog_aa.keys()):
-            for action in _action_chain(catalog_aa[key]):
+            for action in _action_chain(catalog_aa[key], budget):
                 kind = token_text(action.get("/S", ""))
-                if kind in NON_LINK_ACTIONS:
+                if _is_risky_action(action):
                     rows.append(
                         {"site": "catalog_aa", "kind": kind.lstrip("/"), "target": ""}
                     )
@@ -672,9 +900,9 @@ def _detect_links_and_actions(pdf, page_numbers):
         if isinstance(field_aa, pikepdf.Dictionary):
             slots += [("field_aa", field_aa[key]) for key in sorted(field_aa.keys())]
     for site, slot in slots:
-        for action in _action_chain(slot):
+        for action in _action_chain(slot, budget):
             kind = token_text(action.get("/S", ""))
-            if kind in NON_LINK_ACTIONS:
+            if _is_risky_action(action):
                 rows.append(
                     {
                         "site": site,
@@ -900,6 +1128,11 @@ def _remove_metadata(pdf) -> int:
             if key in page.obj:
                 del page.obj[key]
                 removed += 1
+    for owner in _object_metadata_owners(pdf):
+        for key in ("/Metadata", "/PieceInfo"):
+            if key in owner:
+                del owner[key]
+                removed += 1
     if "/ID" in pdf.trailer and not getattr(pdf, "_spectra_preserve_encryption", False):
         del pdf.trailer["/ID"]
     return removed
@@ -930,6 +1163,22 @@ def _remove_embedded_files(pdf) -> int:
             )
         ]
         _write_annots(page, kept)
+    # Associated files (ISO 32000-2 14.13) hang an /AF array off the catalog,
+    # pages, XObjects, annotations and structure elements; each entry is a file
+    # specification whose payload neither route above reaches.
+    for owner in list(_reachable_dicts(pdf)):
+        if "/AF" in owner:
+            del owner["/AF"]
+    # Whatever still holds an embedded payload is reached some other way (an
+    # action's target, a private key). The specification stays, so a reference
+    # to it still resolves, but the embedded bytes go.
+    for owner in list(pdf.objects) + list(_reachable_dicts(pdf)):
+        if isinstance(owner, pikepdf.Dictionary) and isinstance(
+            owner.get("/EF"), pikepdf.Dictionary
+        ):
+            del owner["/EF"]
+            if "/RF" in owner:
+                del owner["/RF"]
     return len(specs)
 
 
@@ -1005,47 +1254,82 @@ def _remove_document_scripts(pdf) -> int:
     return removed
 
 
-def _strip_actions(action, matches, depth: int = 0):
+def _strip_actions(action, matches, budget: _ActionBudget | None = None):
     """Rebuild an action chain without the actions `matches` selects.
 
     An action's `/Next` is a chain, so removing one link must splice rather
     than truncate: everything the removed action would have run afterwards
-    still runs. Returns (replacement or None, removed count)."""
-    if not isinstance(action, pikepdf.Dictionary) or depth > 16:
+    still runs. Returns (replacement or None, removed count).
+
+    The chain is a graph, walked once per action in post-order: an action
+    reached twice is rebuilt once and both owners get the same result, and an
+    edge that loops back to an action still being rebuilt keeps a kept action
+    and drops a removed one, whose actions are already being spliced in."""
+    if not isinstance(action, pikepdf.Dictionary):
         return action, 0
+    keep: list = []
+    done: dict = {}
+    in_progress: set = set()
     removed = 0
-    following = action.get("/Next")
-    if isinstance(following, pikepdf.Array):
-        kept_next = []
-        for entry in following:
-            replacement, sub = _strip_actions(entry, matches, depth + 1)
-            removed += sub
-            if replacement is not None:
-                kept_next.append(replacement)
-        following = pikepdf.Array(kept_next) if kept_next else None
-    elif isinstance(following, pikepdf.Dictionary):
-        following, sub = _strip_actions(following, matches, depth + 1)
-        removed += sub
-    else:
-        following = None
-    if matches(action):
-        return following, removed + 1
-    if following is None:
-        if "/Next" in action:
-            del action["/Next"]
-    else:
-        action["/Next"] = following
-    return action, removed
+    stack = [(action, None)]
+    while stack:
+        node, entries = stack.pop()
+        key = _node_key(node, keep)
+        if entries is None:
+            if key in done or key in in_progress:
+                continue
+            in_progress.add(key)
+            if len(in_progress) + len(done) > MAX_CHAIN_ACTIONS:
+                raise _TooManyActions(
+                    f"an action chain holds more than {MAX_CHAIN_ACTIONS} actions"
+                )
+            if budget is not None:
+                budget.charge()
+            entries = _next_entries(node)
+            stack.append((node, entries))
+            for entry in reversed(entries):
+                if isinstance(entry, pikepdf.Dictionary):
+                    stack.append((entry, None))
+            continue
+        following: list = []
+        for entry in entries:
+            if not isinstance(entry, pikepdf.Dictionary):
+                following.append(entry)
+                continue
+            entry_key = _node_key(entry, keep)
+            if entry_key in done:
+                following.extend(done[entry_key])
+            elif not matches(entry):
+                following.append(entry)
+        in_progress.discard(key)
+        if matches(node):
+            removed += 1
+            done[key] = following
+            continue
+        if not following:
+            if "/Next" in node:
+                del node["/Next"]
+        elif len(following) == 1 and isinstance(following[0], pikepdf.Dictionary):
+            node["/Next"] = following[0]
+        else:
+            node["/Next"] = pikepdf.Array(following)
+        done[key] = [node]
+    result = done[_node_key(action, keep)]
+    if not result:
+        return None, removed
+    if len(result) == 1:
+        return result[0], removed
+    return pikepdf.Array(result), removed
 
 
-def _strip_action_slot(container, key, matches) -> int:
+def _strip_action_slot(container, key, matches, budget: _ActionBudget | None = None) -> int:
     """Prune one `/A` or one `/AA` entry in place."""
     if not isinstance(container, pikepdf.Dictionary):
         return 0
     slot = container.get(Name(key)) if isinstance(key, str) else container.get(key)
     if not isinstance(slot, pikepdf.Dictionary):
         return 0
-    replacement, removed = _strip_actions(slot, matches)
+    replacement, removed = _strip_actions(slot, matches, budget)
     if replacement is None:
         del container[key]
     else:
@@ -1108,26 +1392,38 @@ def _remove_javascript(pdf) -> int:
     slots — the open action, the additional actions on the catalog, the pages,
     their annotations and the form fields, and the outline items' actions. A
     rendition action that also plays media keeps the media and loses `/JS`."""
+    budget = _ActionBudget()
     removed = _remove_document_scripts(pdf)
     for container, key in list(_action_sites(pdf)):
         slot = container.get(Name(key)) if isinstance(key, str) else container.get(key)
-        for action in list(_action_chain(slot)):
+        for action in list(_action_chain(slot, budget)):
             if _carries_script(action) and not _is_js_action(action):
                 del action["/JS"]
                 removed += 1
-        removed += _strip_action_slot(container, key, _is_js_action)
+        removed += _strip_action_slot(container, key, _is_js_action, budget)
     _prune_empty_action_dicts(pdf)
+    removed += _remove_xfa_scripts(pdf)
     return removed
 
 
-def _is_non_link_action(action) -> bool:
-    return isinstance(action, pikepdf.Dictionary) and token_text(action.get("/S", "")) in NON_LINK_ACTIONS
+def _is_risky_action(action) -> bool:
+    """An action that is not plain navigation inside the document. A thread
+    action naming another file reaches outside like a remote go-to does."""
+    if not isinstance(action, pikepdf.Dictionary):
+        return False
+    kind = token_text(action.get("/S", ""))
+    if not kind or kind == "/JavaScript":
+        return False
+    if kind == "/Thread" and action.get("/F") is not None:
+        return True
+    return kind not in HARMLESS_ACTIONS
 
 
 def _remove_links_and_actions(pdf) -> int:
     """Link annotations, and every action that reaches outside the document or
     runs something. A link's own action goes with the annotation, so the two
     halves cannot double-count."""
+    budget = _ActionBudget()
     removed = 0
     for page in pdf.pages:
         annots = page.obj.get("/Annots")
@@ -1141,7 +1437,7 @@ def _remove_links_and_actions(pdf) -> int:
             kept.append(annot)
         _write_annots(page, kept)
     for container, key in list(_action_sites(pdf)):
-        removed += _strip_action_slot(container, key, _is_non_link_action)
+        removed += _strip_action_slot(container, key, _is_risky_action, budget)
     _prune_empty_action_dicts(pdf)
     return removed
 
@@ -1293,6 +1589,34 @@ def _refuse_unreadable(audit: dict) -> None:
         )
 
 
+def _refuse_residue(written, chosen: list, hidden_text_ocr: bool) -> None:
+    """Audit the written file and refuse when a selected category is still in
+    it or could not be read there.
+
+    The two categories a full save clears are not re-checked: the save itself
+    is what removes them, and the revision count is a marker search that the
+    bytes of an uncompressed stream could satisfy."""
+    after = audit_hidden_information(str(written), deep_text="hidden_text" in chosen)
+    rows = {row["id"]: row for row in after["categories"]}
+    unreadable = {entry["category"] for entry in after["unreadable"]}
+    kinds = set(REMOVABLE_TEXT_KINDS) | ({OCR_TEXT_KIND} if hidden_text_ocr else set())
+    for category in chosen:
+        if category in FREE_FROM_SAVE:
+            continue
+        row = rows.get(category, {})
+        if category == "hidden_text":
+            # Partial coverage, and a recognition layer nobody asked for, are
+            # left on purpose and are not residue.
+            remaining = sum(n for kind, n in row.get("by_kind", {}).items() if kind in kinds)
+        else:
+            remaining = row.get("count", 0)
+        if remaining or category in unreadable or row.get("unreadable"):
+            raise ValueError(
+                f"Sanitizing did not remove all {category} from this document, "
+                "so the result was not saved."
+            )
+
+
 def sanitize_pdf(
     file: str,
     output: str,
@@ -1338,7 +1662,6 @@ def sanitize_pdf(
         )
 
     output_path = Path(output)
-    same_file = is_same_file(file, output)
     removed = {cid: 0 for cid in CATEGORY_IDS}
 
     options = {"form_fields_mode": form_fields_mode, "hidden_text_ocr": bool(hidden_text_ocr)}
@@ -1357,14 +1680,17 @@ def sanitize_pdf(
                 continue
             removed[category] = REMOVERS[category](pdf, before, options)
 
+        # Every output is staged and audited again before it lands: a report
+        # that says a category is gone is checked against the written file,
+        # and a file that still holds it never replaces anything. The audit
+        # runs while the source is still open, because a staged copy of a
+        # password-opened document borrows its credential only until then.
         # The Pdf is closed inside the block: the destination cannot be
         # replaced while it is held open.
-        if same_file:
-            with staged_write(output_path) as staged:
-                save_pdf(pdf, staged)
-                pdf.close()
-        else:
-            save_pdf(pdf, output_path)
+        with staged_write(output_path) as staged:
+            save_pdf(pdf, staged)
+            _refuse_residue(staged, chosen, bool(hidden_text_ocr))
+            pdf.close()
 
     return {
         "output": str(output_path),

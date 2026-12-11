@@ -526,7 +526,7 @@ class TestFileNames:
             ("  padded  ", "padded"),
             ("trailing...", "trailing"),
             ("CON", "CON_"),
-            ("nul.pdf", "nul.pdf_"),
+            ("nul.pdf", "nul_.pdf"),
             ("com4", "com4_"),
             ("console", "console"),
             ("", "fallback"),

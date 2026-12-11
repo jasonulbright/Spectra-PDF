@@ -87,6 +87,7 @@ from .mrc_classify import (
     classify_page as _classify_page,
     _image_refusal,
     _placement_is_upright,
+    image_too_large,
     page_box as _page_box,
 )
 from .page_images import _walk_placements, replace_placement_with_layers
@@ -222,6 +223,10 @@ def _lift_image(pdf, page, candidate: _Candidate) -> Image.Image | None:
     target = placements[candidate.index]
     xobj = _lookup_xobject(target["name"], resources, None)
     if xobj is None:
+        return None
+    # The decode is one allocation of whatever the dictionary declares, so the
+    # declared size is checked first; the rasterizer below is resolution-capped.
+    if image_too_large(xobj):
         return None
     try:
         im = pikepdf.PdfImage(xobj).as_pil_image()

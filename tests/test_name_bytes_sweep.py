@@ -1486,10 +1486,13 @@ def _sanitize_kitchen(tmp_dir: str, field_type: bytes) -> str:
 
 
 class TestSanitizingReadsEveryNameThatIsNotUtf8:
-    """An annotation, action or field type the vocabulary does not know is
-    not a comment, not a script and not a link: the audit reports what it
-    does know and the removal removes exactly that. `str()` of such a type
-    raised, and the audit refused the whole document."""
+    """An annotation or field type the vocabulary does not know is not a
+    comment and not a link, and an action type it does not know is not a
+    script: the audit reports what it does know and the removal removes
+    exactly that. Actions are judged against a list of harmless navigation,
+    so an action type nobody recognises counts as one that may reach outside
+    the document. `str()` of such a type raised, and the audit refused the
+    whole document."""
 
     def test_the_audit_reports_each_category(self, tmp_dir):
         from engine.sanitize import audit_hidden_information
@@ -1504,7 +1507,12 @@ class TestSanitizingReadsEveryNameThatIsNotUtf8:
         assert by_id["javascript"]["detail"] == [{"site": "catalog_aa", "where": "document action: WS"}]
         assert by_id["links_and_actions"]["detail"] == [
             {"kind": "laun#fcch", "page": 1, "site": "link", "target": "a.exe"},
-            {"kind": "uri", "page": 1, "site": "link", "target": "http://y"}]
+            {"kind": "Java#FCScript", "page": 1, "site": "annotation_action", "target": ""},
+            {"kind": "uri", "page": 1, "site": "link", "target": "http://y"},
+            {"kind": "Rend#FCition", "page": 1, "site": "annotation_action", "target": ""},
+            {"kind": "Sub#FCmitForm", "page": 1, "site": "page_aa", "target": "http://x"},
+            {"kind": "Laun#FCch", "site": "open_action", "target": "x.exe"},
+            {"kind": "Java#FCScript", "site": "catalog_aa", "target": ""}]
 
     def test_the_removal_removes_what_the_audit_named(self, tmp_dir):
         from engine.sanitize import CATEGORY_IDS, sanitize_pdf
@@ -1513,13 +1521,15 @@ class TestSanitizingReadsEveryNameThatIsNotUtf8:
         result = sanitize_pdf(_sanitize_kitchen(tmp_dir, b"/Tx"), out,
                               categories=[c for c in CATEGORY_IDS if c != "signatures"])
         removed = {c["id"]: c["removed"] for c in result["categories"] if c["removed"]}
+        # The field's own unknown action goes with the field, so the removal
+        # counts one action fewer than the audit listed.
         assert removed == {"embedded_files": 1, "comments": 1, "form_fields": 2, "javascript": 1,
-                           "links_and_actions": 2}
+                           "links_and_actions": 6}
         with pikepdf.open(out) as pdf:
             left = [bytes(a.get("/Subtype")) for a in pdf.pages[0].obj.Annots]
             catalog = sorted(pdf.Root.keys())
         assert left == [b"/Te\xfcxt", b"/Scr\xfceen"]
-        assert catalog == ["/AA", "/OpenAction", "/Pages", "/Type"]
+        assert catalog == ["/OpenAction", "/Pages", "/Type"]
 
 
 class TestEveryEditReadsPastAKeywordThatIsNotUtf8:

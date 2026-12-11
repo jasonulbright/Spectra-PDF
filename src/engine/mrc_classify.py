@@ -20,6 +20,16 @@ MIN_COVERAGE = 0.90
 PLACEMENT_TOLERANCE = 1e-3
 DECISION_MRC = "mrc"
 
+# The largest page image a scan pass decodes, in pixels: Pillow's own
+# decompression-bomb warning threshold. It admits an A3 page scanned at 600 dpi
+# (7016 x 9921) and refuses a declared size that would be decoded into one
+# allocation of gigabytes before anything could look at it.
+MAX_SCAN_PIXELS = 89_478_485
+
+# Samples per pixel by colour space, for the decoded-size estimate. A space not
+# listed counts as four, the most a page image this pass reads can carry.
+_COMPONENTS = {"/DeviceGray": 1, "/CalGray": 1, "/DeviceRGB": 3, "/CalRGB": 3, "/Lab": 3}
+
 
 @dataclass
 class _Candidate:
@@ -60,6 +70,33 @@ def _image_refusal(xobj, *, allow_bilevel: bool = False) -> str | None:
     if cs is not None and isinstance(cs, pikepdf.Array) and len(cs) and token_text(cs[0]) == "/Indexed":
         return "the page image uses an indexed color space"
     return None
+
+
+def image_too_large(xobj) -> bool:
+    """Whether decoding this image XObject would exceed the scan budget.
+
+    Judged from the dictionary alone, before any sample is decoded, because
+    the decode itself is the allocation being bounded. A size that cannot be
+    read is too large: nothing downstream can decode it either."""
+    try:
+        width = int(xobj.get("/Width"))
+        height = int(xobj.get("/Height"))
+        bpc = int(xobj.get("/BitsPerComponent", 8))
+    except (TypeError, ValueError):
+        return True
+    if width <= 0 or height <= 0:
+        return True
+    cs = xobj.get("/ColorSpace")
+    if isinstance(cs, pikepdf.Array) and len(cs) and token_text(cs[0]) == "/ICCBased":
+        try:
+            components = int(cs[1].get("/N", 4))
+        except (TypeError, ValueError, AttributeError, IndexError):
+            components = 4
+    else:
+        components = _COMPONENTS.get(token_text(cs) if cs is not None else "/DeviceGray", 4)
+    pixels = width * height
+    sample_bytes = pixels * max(1, min(components, 4)) * max(1, (bpc + 7) // 8)
+    return pixels > MAX_SCAN_PIXELS or sample_bytes > MAX_SCAN_PIXELS * 3
 
 
 def _placement_is_upright(matrix) -> bool:
@@ -104,6 +141,8 @@ def classify_page(
     refusal = _image_refusal(xobj, allow_bilevel=allow_bilevel)
     if refusal is not None:
         return None, refusal
+    if image_too_large(xobj):
+        return None, "the page image is too large to process"
     if has_other_visible_content(pdf, instructions, resources, None):
         return None, "this page draws more than a scanned image"
 

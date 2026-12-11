@@ -421,13 +421,85 @@ class EmbeddedCMap:
         return 0
 
 
+_FLATE_NAMES = frozenset({"/FlateDecode", "/Fl"})
+_HEX_NAMES = frozenset({"/ASCIIHexDecode", "/AHx"})
+_A85_NAMES = frozenset({"/ASCII85Decode", "/A85"})
+
+
+def decoded_within(stream, limit: int) -> Optional[bool]:
+    """Whether every layer of the stream's filter chain decodes within `limit`
+    bytes, measured layer by layer without the library's decoder: True or
+    False, or None when the chain holds a filter this cannot count (anything
+    but Flate and the two ASCII encodings) or does not decode.
+
+    Each layer's input is the previous layer's bounded output, so a chain of
+    several Flate layers is bounded as a whole rather than at its first layer.
+    Predictor parameters never enlarge their input, so they do not change the
+    answer."""
+    import base64
+    import binascii
+
+    try:
+        declared = stream.get("/Filter")
+        if declared is None:
+            names = []
+        elif isinstance(declared, pikepdf.Name):
+            names = [str(declared)]
+        elif isinstance(declared, pikepdf.Array) and all(
+            isinstance(entry, pikepdf.Name) for entry in declared
+        ):
+            names = [str(entry) for entry in declared]
+        else:
+            return None
+        if any(n not in _FLATE_NAMES | _HEX_NAMES | _A85_NAMES for n in names):
+            return None
+        data = bytes(stream.read_raw_bytes())
+        for index, name in enumerate(names):
+            if name in _FLATE_NAMES and index == len(names) - 1:
+                # The last layer is only counted, never held: the caller's own
+                # read is what keeps the bytes.
+                decoder = zlib.decompressobj()
+                total = 0
+                pending = data
+                while pending:
+                    total += len(decoder.decompress(pending, 1 << 20))
+                    if total > limit:
+                        return False
+                    pending = decoder.unconsumed_tail
+                return True
+            if name in _FLATE_NAMES:
+                decoder = zlib.decompressobj()
+                out = bytearray(decoder.decompress(data, limit + 1))
+                while decoder.unconsumed_tail and len(out) <= limit:
+                    out += decoder.decompress(decoder.unconsumed_tail, limit + 1 - len(out))
+                data = bytes(out)
+            elif name in _HEX_NAMES:
+                body = bytes(ch for ch in data.split(b">")[0] if not chr(ch).isspace())
+                data = binascii.unhexlify(body + b"0" if len(body) % 2 else body)
+            else:
+                data = base64.a85decode(data.strip(), adobe=True, ignorechars=b" \t\r\n\f\v")
+            if len(data) > limit:
+                return False
+        return len(data) <= limit
+    except Exception:
+        return None
+
+
 def bounded_read(stream, limit: int) -> tuple[Optional[bytes], bool]:
     """`(decoded bytes, False)`, `(None, True)` past `limit`, or `(None, False)`
     when the stream cannot be decoded. A leading Flate layer is counted while
-    it inflates, so a small stream that expands without bound is never held."""
+    it inflates, so a small stream that expands without bound is never held;
+    a chain of Flate and ASCII layers is counted through every layer."""
+    measured = decoded_within(stream, limit)
+    if measured is False:
+        return None, True
     names = stream.get("/Filter")
     first = names[0] if isinstance(names, pikepdf.Array) and len(names) else names
-    if isinstance(first, pikepdf.Name) and bytes(first) in (b"/FlateDecode", b"/Fl"):
+    if (
+        measured is None
+        and isinstance(first, pikepdf.Name)
+        and bytes(first) in (b"/FlateDecode", b"/Fl")
+    ):
         decoder = zlib.decompressobj()
         pending = bytes(stream.read_raw_bytes())
         total = 0

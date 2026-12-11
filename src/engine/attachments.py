@@ -13,7 +13,15 @@ from pathlib import Path
 import pikepdf
 from engine.credentials import open_pdf
 from engine.inplace import is_same_file, staged_write, write_bytes_staged
+from engine.pdf_fonts import bounded_read
 from engine.pdf_save import save_pdf
+
+# The most decoded bytes one embedded file may hold when it is extracted.
+# pikepdf offers no streaming decode, so the whole file is held in memory once;
+# the cap is checked while the data inflates, because the size the file
+# declares in /Params is the author's word and a short Flate stream can expand
+# to gigabytes.
+MAX_EXTRACT_BYTES = 512 * 1024 * 1024
 
 
 def _count(value) -> int | None:
@@ -106,12 +114,29 @@ def add_attachment(
     return {"output": str(output_path), "name": attach_name, "size": len(data), "mime": mime}
 
 
+def embedded_file_bytes(spec) -> bytes:
+    """The decoded bytes of an attached file spec, within `MAX_EXTRACT_BYTES`."""
+    stream = spec.get_file().obj
+    params = stream.get("/Params")
+    declared = params.get("/Size") if isinstance(params, pikepdf.Dictionary) else None
+    if isinstance(declared, int) and declared > MAX_EXTRACT_BYTES:
+        raise ValueError("The embedded file is too large to extract.")
+    data, too_large = bounded_read(stream, MAX_EXTRACT_BYTES)
+    if too_large:
+        raise ValueError("The embedded file is too large to extract.")
+    if data is None:
+        # Not decodable within the bound's own reader: let the library report
+        # the failure in its own words, exactly as before the bound existed.
+        data = spec.get_file().read_bytes()
+    return data
+
+
 def extract_attachment(file: str, name: str, output: str) -> dict:
     """Write an embedded file out to `output` on disk."""
     with open_pdf(file) as pdf:
         if name not in pdf.attachments:
             raise ValueError(f"no attachment named {name!r}")
-        data = pdf.attachments[name].get_file().read_bytes()
+        data = embedded_file_bytes(pdf.attachments[name])
     write_bytes_staged(output, data)
     return {"output": str(output), "name": name, "size": len(data)}
 
