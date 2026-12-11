@@ -2460,6 +2460,15 @@ export const PANEL_STRINGS = {
   'panel.portfolio.empty': 'This portfolio has no files yet.',
   'panel.portfolio.openBtn': 'Open',
   'panel.portfolio.openOsTitle': 'Open with the app your PC uses for this file type',
+  // Asked before a file from inside the PDF is handed to the system. {{name}}
+  // is the file's own name as the document gives it, shown verbatim.
+  'panel.portfolio.openOsConfirmTitle': 'Open this file?',
+  'panel.portfolio.openOsConfirm':
+    '{{name}} will open with the app your PC uses for this file type. A file inside a PDF can come from anyone. Open it only if you trust this document.',
+  // The host will not hand this file type to the system at all.
+  'panel.portfolio.openOsRefusedTitle': 'Can’t open this file',
+  'panel.portfolio.openOsRefused':
+    'This file type can’t be opened from Spectra PDF. You can show it in its folder instead.',
   'panel.portfolio.saveBtn': 'Save…',
   'panel.portfolio.updateBtn': 'Update…',
   'panel.portfolio.updateTitle': 'Replace this file’s contents from a file on disk',
@@ -2565,6 +2574,9 @@ export const PANEL_STRINGS = {
   'panel.sig.policyWithin': 'Within the certification',
   'panel.sig.policyViolated': 'Outside what the certification allows',
   'panel.sig.policyUnjudged': 'Not checked against the certification',
+  // An approval signature on a document with no certification: the change
+  // after signing goes beyond what that signature allows.
+  'panel.sig.policyViolatedApproval': 'Changed after signing in a way this signature does not allow',
   'panel.sig.levelNone': 'No changes allowed',
   'panel.sig.levelFormFill': 'Form filling and signing allowed',
   'panel.sig.levelAnnotate': 'Form filling, signing and commenting allowed',
