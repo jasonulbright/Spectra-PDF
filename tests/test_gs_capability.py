@@ -1032,3 +1032,22 @@ def test_no_module_decides_ghostscript_by_file_existence():
         for name in gs_axis.modules_matching(pattern, skip={"gs_capability.py"}):
             offenders.append(f"{name}: {pattern}")
     assert not offenders, offenders
+
+
+def test_only_a_ghostscript_name_is_ever_probed(monkeypatch, tmp_path):
+    # The path arrives with a request from the window, and probing it runs
+    # it, so a program that is not Ghostscript is refused before any spawn.
+    def spawned(*_a, **_k):
+        raise AssertionError("a refused name must not be run")
+
+    monkeypatch.setattr(gc, "_run", spawned)
+    monkeypatch.setattr(gc.shutil, "which", spawned)
+    for path in (r"C:\Windows\System32\cmd.exe", "/bin/sh", "powershell", str(tmp_path / "gsx.exe")):
+        answer = gc.resolve(path)
+        assert not answer.available
+        assert answer.reason == gc.NOT_EXECUTABLE
+        assert answer.detail == gc.NOT_GHOSTSCRIPT_NAME
+        assert answer.path == path
+    for name in ("gswin64c.exe", "GSWIN32C.EXE", "gs", "gs-10.05", "gswin64c.cmd", "ghostscript.exe"):
+        assert gc.names_ghostscript(rf"C:\tools\{name}"), name
+        assert gc.names_ghostscript(f"/usr/local/bin/{name}"), name

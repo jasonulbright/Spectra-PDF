@@ -903,12 +903,36 @@ pub fn candidates() -> Vec<Candidate> {
 /// through PATH.
 fn explicit_launcher(path: &str) -> Result<Launcher, AudiverisStatus> {
     let path = path.trim();
+    if !names_audiveris(path) {
+        // The path comes from the window. Probing it runs it, so a program
+        // whose name is not Audiveris's is never started.
+        return Err(AudiverisStatus::unavailable(
+            &Launcher::Exe(PathBuf::from(path)),
+            NOT_EXECUTABLE,
+            NOT_AUDIVERIS_NAME,
+        ));
+    }
     if path.contains('/') || path.contains('\\') {
         return Ok(Launcher::Exe(PathBuf::from(path)));
     }
     crate::gs::which(path).map(|hit| Launcher::Exe(PathBuf::from(hit))).ok_or_else(|| {
         AudiverisStatus::unavailable(&Launcher::Exe(PathBuf::from(path)), NOT_EXECUTABLE, "")
     })
+}
+
+/// The detail of a configured path refused for its name.
+pub const NOT_AUDIVERIS_NAME: &str = "this program name is not an Audiveris name";
+
+/// Whether the file name in `path` has "audiveris" in it, as the installer's
+/// `Audiveris.exe`, the Linux `bin/Audiveris` and package shims all do.
+/// Either slash separates folders, whatever the platform.
+pub fn names_audiveris(path: &str) -> bool {
+    path.trim()
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("audiveris")
 }
 
 /// The answer for a configured path, or for what discovery finds. A
@@ -1383,6 +1407,20 @@ mod tests {
         });
         assert_eq!(failed.kind, VERSION_BELOW_MINIMUM);
         assert_eq!(failed.source.as_deref(), Some(SOURCE_PATH));
+    }
+
+    #[test]
+    fn only_an_audiveris_name_is_probed() {
+        for path in [r"C:\Program Files\Audiveris\Audiveris.exe", "/opt/audiveris/bin/Audiveris", "audiveris"] {
+            assert!(names_audiveris(path), "{path} should be probed");
+        }
+        for path in [r"C:\Windows\System32\cmd.exe", "/bin/sh", r"C:\Audiveris\run.bat", ""] {
+            assert!(!names_audiveris(path), "{path} should be refused");
+        }
+        let status = resolve(Some(r"C:\Windows\System32\cmd.exe"), SOURCE_PREFERENCES);
+        assert_eq!(status.kind, NOT_EXECUTABLE);
+        assert_eq!(status.detail.as_deref(), Some(NOT_AUDIVERIS_NAME));
+        assert_eq!(status.path.as_deref(), Some(r"C:\Windows\System32\cmd.exe"));
     }
 
     #[test]

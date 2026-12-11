@@ -749,6 +749,12 @@ pub fn resolve(explicit: Option<&str>, bundled: Option<&Path>) -> GsAnswer {
     if let Some(explicit) = explicit {
         let explicit = explicit.trim();
         if !explicit.is_empty() {
+            if !names_ghostscript(explicit) {
+                // The path comes from the window's settings. Probing it runs
+                // it, so a name that is not Ghostscript's is never started.
+                return GsAnswer::unavailable(explicit, NOT_EXECUTABLE, NOT_GHOSTSCRIPT_NAME)
+                    .from_source(SOURCE_EXPLICIT);
+            }
             if explicit.contains('/') || explicit.contains('\\') {
                 return probe(explicit).from_source(SOURCE_EXPLICIT);
             }
@@ -766,6 +772,28 @@ pub fn resolve(explicit: Option<&str>, bundled: Option<&Path>) -> GsAnswer {
         RESOLUTION_BUDGET,
         probe_with_budget,
     )
+}
+
+/// The detail of an explicit path refused for its name.
+pub const NOT_GHOSTSCRIPT_NAME: &str = "this program name is not a Ghostscript name";
+
+/// Whether the file name in `path` is one a Ghostscript program has:
+/// `gs`, `gsc`, `gswin64c`, `gswin32c` and the like, `gs-10.05`, or a name
+/// with "ghostscript" in it, with or without `.exe`. Either slash separates
+/// folders, whatever the platform.
+pub fn names_ghostscript(path: &str) -> bool {
+    let name = path
+        .trim()
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    stem == "gs"
+        || stem == "gsc"
+        || stem.starts_with("gswin")
+        || stem.starts_with("gs-")
+        || stem.contains("ghostscript")
 }
 
 fn resolve_candidates_with(
@@ -1359,6 +1387,28 @@ mod tests {
         assert!(!answer.available);
         assert_eq!(answer.reason, NOT_EXECUTABLE);
         assert_eq!(answer.path, "no-such-ghostscript");
+    }
+
+    #[test]
+    fn only_a_ghostscript_name_is_probed() {
+        for path in [
+            r"C:\Program Files\gs\gs10.05.1\bin\gswin64c.exe", "/usr/bin/gs", "gs", "GS.EXE",
+            "/opt/homebrew/bin/gs-10.05", "gswin32c", r"D:\tools\ghostscript.exe",
+        ] {
+            assert!(names_ghostscript(path), "{path} should be probed");
+        }
+        for path in [
+            r"C:\Windows\System32\cmd.exe", "/bin/sh", "powershell", r"C:\x\gsx.exe",
+            r"\\server\share\evil.exe", "", r"C:\gs\", "notepad.exe",
+        ] {
+            assert!(!names_ghostscript(path), "{path} should be refused");
+        }
+        // Refused before anything runs, and still the explicit answer.
+        let answer = resolve(Some(r"C:\Windows\System32\cmd.exe"), None);
+        assert!(!answer.available);
+        assert_eq!(answer.reason, NOT_EXECUTABLE);
+        assert_eq!(answer.detail, NOT_GHOSTSCRIPT_NAME);
+        assert_eq!(answer.path, r"C:\Windows\System32\cmd.exe");
     }
 
     #[test]
