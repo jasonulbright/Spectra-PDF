@@ -224,12 +224,71 @@ pub async fn open_portfolio_member_file(app: AppHandle, path: String) -> Result<
     if !canonical.is_file() {
         return Err(format!("Member file not found: {}", canonical.display()));
     }
+    if !is_openable_member_type(&canonical) {
+        // The window maps this exact text to its own message and offers to
+        // show the file in its folder instead.
+        return Err(UNSAFE_MEMBER_TYPE.to_string());
+    }
+    mark_from_internet(&canonical);
     use tauri_plugin_shell::ShellExt;
     #[allow(deprecated)]
     app.shell()
         .open(canonical.to_string_lossy().to_string(), None)
         .map_err(|e| e.to_string())
 }
+
+/// The refusal `open_portfolio_member_file` returns for a type it will not
+/// hand to the shell. The window matches this exact text.
+pub(crate) const UNSAFE_MEMBER_TYPE: &str = "UNSAFE_MEMBER_TYPE";
+
+/// The member types the shell may open, lowercase, without the dot.
+///
+/// A file inside a PDF can come from anyone, and the shell runs whatever the
+/// extension says: a program, a script, a shortcut or an installer would run
+/// with one click. So this is a list of documents, pictures and media that
+/// open in a viewer, and every other type is refused. Macro-enabled Office
+/// types and HTML are left out on purpose.
+pub(crate) const OPENABLE_MEMBER_EXTENSIONS: [&str; 31] = [
+    "pdf", "txt", "csv", "tsv", "log", "md", "json",
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff",
+    "docx", "xlsx", "pptx", "odt", "ods", "odp",
+    "mp3", "wav", "m4a", "flac", "ogg", "mp4", "m4v", "mov", "webm", "mkv",
+];
+
+/// Whether `path` is a member type the shell may open. Pure, so the list is
+/// testable without an AppHandle. The extension must match exactly, so a
+/// name that ends in a dot or a space ("a.exe.", "a.txt ") has no listed
+/// extension and is refused.
+pub(crate) fn is_openable_member_type(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+        return false;
+    };
+    // An NTFS stream name ("a.txt:x.exe") is not a plain file name.
+    if name.contains(':') {
+        return false;
+    }
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    let ext = ext.to_ascii_lowercase();
+    OPENABLE_MEMBER_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// Marks an extracted member as downloaded from the internet, so Windows and
+/// Office open it with their usual caution (Protected View, SmartScreen).
+/// Best effort: a drive without alternate data streams has no mark to give.
+#[cfg(windows)]
+fn mark_from_internet(path: &Path) {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    let _ = fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+#[cfg(not(windows))]
+fn mark_from_internet(_path: &Path) {}
 
 // ── File dialogs ──────────────────────────────────────────────────────────
 
@@ -269,7 +328,10 @@ fn save_filter(default_path: Option<&str>) -> (&'static str, &'static [&'static 
         .map(|ext| ext.to_string_lossy().to_lowercase());
     match extension.as_deref() {
         Some("mxl" | "musicxml") => ("MusicXML", &["mxl", "musicxml"]),
-        _ => ("PDF Files", &["pdf", "pdfx"]),
+        None | Some("" | "pdf" | "pdfx") => ("PDF Files", &["pdf", "pdfx"]),
+        // An extracted attachment keeps its own type: under the PDF filter
+        // the dialog can add ".pdf" to a text file or a picture.
+        Some(_) => ("All Files", &["*"]),
     }
 }
 
@@ -1167,11 +1229,63 @@ pub async fn delete_batch_scratch(path: String) -> Result<(), String> {
 /// Arbitrary-path binary read for the batch driver. A serde `Vec<u8>` return
 /// JSON-encodes every byte as a number — hostile to a long unattended run
 /// over large scanned PDFs. A raw `Response` body crosses the IPC as binary.
+///
+/// Only a regular file is read, never a device or a folder, and never more
+/// than [`READ_FILE_BINARY_MAX`]: the whole file crosses into the window as
+/// one buffer, so a device such as `/dev/zero` or a larger file could only
+/// exhaust memory.
 #[tauri::command]
 pub async fn read_file_binary(file_path: String) -> Result<tauri::ipc::Response, String> {
-    let bytes =
-        fs::read(&file_path).map_err(|e| format!("Failed to read {}: {}", file_path, e))?;
+    if is_device_path(&file_path) {
+        return Err(format!("Failed to read {}: not a file", file_path));
+    }
+    let meta =
+        fs::metadata(&file_path).map_err(|e| format!("Failed to read {}: {}", file_path, e))?;
+    if !meta.is_file() {
+        return Err(format!("Failed to read {}: not a file", file_path));
+    }
+    if meta.len() > READ_FILE_BINARY_MAX {
+        return Err(format!("Failed to read {}: the file is too large", file_path));
+    }
+    use std::io::Read;
+    let file =
+        fs::File::open(&file_path).map_err(|e| format!("Failed to read {}: {}", file_path, e))?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    // The file can grow between the size check and the read.
+    file.take(READ_FILE_BINARY_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read {}: {}", file_path, e))?;
+    if bytes.len() as u64 > READ_FILE_BINARY_MAX {
+        return Err(format!("Failed to read {}: the file is too large", file_path));
+    }
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// The largest file `read_file_binary` returns.
+pub(crate) const READ_FILE_BINARY_MAX: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Whether `path` names a device or a kernel interface rather than a file:
+/// the Windows device namespace (`\\.\`, and `\\?\` other than a drive or
+/// a share), and `/dev`, `/proc` and `/sys`. A long `\\?\C:\` path and a
+/// network share stay readable, because batch sources live on both.
+pub(crate) fn is_device_path(path: &str) -> bool {
+    let p = path.trim().replace('/', "\\");
+    if p.starts_with("\\\\.\\") || p.starts_with("\\??\\") {
+        return true;
+    }
+    if let Some(rest) = p.strip_prefix("\\\\?\\") {
+        let bytes = rest.as_bytes();
+        let drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        let share = rest.get(..4).is_some_and(|head| head.eq_ignore_ascii_case("UNC\\"));
+        return !(drive || share);
+    }
+    let unix = path.trim();
+    ["/dev", "/proc", "/sys"]
+        .iter()
+        .any(|root| unix == *root || unix.starts_with(&format!("{root}/")))
 }
 
 /// Bytes of a file no larger than `max_bytes`, or an empty body without
@@ -3278,6 +3392,57 @@ mod tests {
         assert_eq!(super::save_filter(Some("doc.pdf")).0, "PDF Files");
         assert_eq!(super::save_filter(Some("doc")).0, "PDF Files");
         assert_eq!(super::save_filter(None).0, "PDF Files");
+    }
+
+    #[test]
+    fn binary_reads_refuse_devices_but_not_files_or_shares() {
+        use super::is_device_path as device;
+        for path in [
+            r"\\.\PhysicalDrive0", r"\\.\pipe\x", "//./COM1", r"\\?\GLOBALROOT\Device\X",
+            r"\\?\Volume{0}\x.pdf", r"\??\C:\x.pdf", "/dev/zero", "/proc/self/mem", "/sys",
+        ] {
+            assert!(device(path), "{path} should be refused");
+        }
+        for path in [
+            r"C:\scans\a.pdf", r"\\?\C:\long\a.pdf", r"\\?\UNC\server\share\a.pdf",
+            r"\\server\share\a.pdf", "/home/u/a.pdf", "/devices/a.pdf", "a.pdf",
+        ] {
+            assert!(!device(path), "{path} should stay readable");
+        }
+    }
+
+    #[test]
+    fn a_device_or_folder_is_never_read_whole() {
+        let dir = std::env::temp_dir();
+        let err = tauri::async_runtime::block_on(super::read_file_binary(
+            dir.to_string_lossy().to_string(),
+        ))
+        .err()
+        .unwrap();
+        assert!(err.contains("not a file"), "{err}");
+    }
+
+    #[test]
+    fn an_attachment_name_saves_under_its_own_type() {
+        assert_eq!(super::save_filter(Some("notes.txt")).0, "All Files");
+        assert_eq!(super::save_filter(Some(r"C:\out\photo.JPG")).1, &["*"]);
+        assert_eq!(super::save_filter(Some("scan.PDF")).0, "PDF Files");
+    }
+
+    #[test]
+    fn only_document_and_media_members_open_in_the_shell() {
+        use super::is_openable_member_type as ok;
+        for name in ["notes.txt", "photo.JPG", "report.docx", "clip.mp4", "doc.pdf", "a.b.csv"] {
+            assert!(ok(Path::new(name)), "{name} should open");
+        }
+        for name in [
+            "setup.exe", "run.bat", "run.cmd", "script.ps1", "a.vbs", "a.js", "a.hta",
+            "link.lnk", "page.html", "page.htm", "a.svg", "sheet.xlsm", "doc.docm",
+            "installer.msi", "a.scr", "a.com", "a.url", "a.jar", "a.zip", "a.iso",
+            "a.exe.", "a.txt ", "a.txt:evil.exe", ".txt", "noextension", "COM1.tar.gz",
+        ] {
+            assert!(!ok(Path::new(name)), "{name} should be refused");
+        }
     }
 
     #[test]

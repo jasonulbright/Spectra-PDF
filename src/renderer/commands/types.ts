@@ -230,6 +230,11 @@ export interface AppCommandHandlers {
     paths: readonly string[],
     delta: import('../lib/page-edit-gate').PageDelta,
   ): Promise<boolean>;
+  /** A two-choice confirmation in the app's one dialog queue, for a panel
+   * that must have a yes before it acts. `affirmLabel` names the action in
+   * place of a generic Continue. Resolves true only on that button; Cancel,
+   * Escape and closing the dialog resolve false. */
+  confirmAction(title: string, message: string, affirmLabel: string): Promise<boolean>;
 }
 
 /** What `formCandidates.publish` placed. `stale`: the document stopped being

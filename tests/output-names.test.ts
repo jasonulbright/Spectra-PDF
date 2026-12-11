@@ -2,7 +2,7 @@
 // dialogs themselves are not testable and a wrong suggestion silently proposes
 // overwriting an unrelated document's output.
 import { describe, expect, it } from 'vitest';
-import { fileBaseName, suffixedOutputName } from '../src/renderer/lib/output-names';
+import { attachmentSaveName, fileBaseName, suffixedOutputName } from '../src/renderer/lib/output-names';
 
 describe('fileBaseName', () => {
   it('drops the last extension', () => {
@@ -43,5 +43,45 @@ describe('suffixedOutputName', () => {
     expect(suffixedOutputName('report_compressed.pdf', 'compressed')).toBe(
       'report_compressed_compressed.pdf',
     );
+  });
+});
+
+describe('attachmentSaveName', () => {
+  it('keeps a plain name as it is', () => {
+    expect(attachmentSaveName('invoice 2026.xlsx')).toBe('invoice 2026.xlsx');
+  });
+
+  it('drops folders, whichever separator the document used', () => {
+    expect(attachmentSaveName('a/b/c.txt')).toBe('c.txt');
+    expect(attachmentSaveName('C:\\Users\\x\\AppData\\Startup\\run.bat')).toBe('run.bat');
+    expect(attachmentSaveName('..\\..\\evil.bat')).toBe('evil.bat');
+    expect(attachmentSaveName('../../etc/passwd')).toBe('passwd');
+  });
+
+  it('drops a drive prefix with no separator after it', () => {
+    expect(attachmentSaveName('C:notes.txt')).toBe('notes.txt');
+  });
+
+  it('never proposes a hidden file or a parent folder', () => {
+    expect(attachmentSaveName('.bashrc')).toBe('bashrc');
+    expect(attachmentSaveName('..')).toBe('attachment');
+    expect(attachmentSaveName('a/..')).toBe('attachment');
+    expect(attachmentSaveName('report.')).toBe('report');
+  });
+
+  it('removes direction overrides and other invisible characters', () => {
+    // U+202E before `txt.exe` makes the name draw as `invoiceexe.txt`.
+    expect(attachmentSaveName('invoice\u202Etxt.exe')).toBe('invoicetxt.exe');
+    expect(attachmentSaveName('\u2066a\u2069\u200E\u200Fb\u202A\u202C.pdf')).toBe('ab.pdf');
+    expect(attachmentSaveName('line\nbreak\u0000.txt')).toBe('linebreak.txt');
+    // A hidden character cannot keep a separator from being seen.
+    expect(attachmentSaveName('..\u200B/x.txt')).toBe('x.txt');
+  });
+
+  it('falls back when nothing usable is left', () => {
+    expect(attachmentSaveName('')).toBe('attachment');
+    expect(attachmentSaveName('   ')).toBe('attachment');
+    expect(attachmentSaveName('folder/')).toBe('attachment');
+    expect(attachmentSaveName('\u202E')).toBe('attachment');
   });
 });

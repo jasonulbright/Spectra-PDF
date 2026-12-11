@@ -105,6 +105,7 @@ const noopHandlers = (): AppCommandHandlers => ({
   restyleLink: vi.fn(async () => true),
   removeLink: vi.fn(async () => true),
   confirmPageEdit: vi.fn(async () => true),
+  confirmAction: vi.fn(async () => false),
 });
 
 afterEach(() => {

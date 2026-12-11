@@ -5,7 +5,7 @@ import { useOperations } from '../hooks/useOperations';
 import { useOwnedOperationRun } from '../hooks/useOwnedOperationRun';
 import type { OwnedOperationRun } from '../lib/owned-operation-run';
 import { EDIT_DECLINED } from '../lib/edit-text';
-import { dialog, app } from '../lib/tauri-bridge';
+import { dialog, app, file } from '../lib/tauri-bridge';
 import { getCommandContext } from '../commands/context';
 import { NoFileOpen } from '../components/NoFileOpen';
 import { StatusBar } from '../components/StatusBar';
@@ -13,6 +13,8 @@ import { TEST_HARNESS_ENABLED, registerPortfolioHandlers } from '../testHarness'
 import { useTranslation } from 'react-i18next';
 import { tChrome, tChromeCount } from '../i18n';
 import { formatBytes } from '../lib/format-bytes';
+import { attachmentSaveName } from '../lib/output-names';
+import { openMemberExternally } from '../lib/portfolio-member-open';
 
 interface Member {
   name: string;
@@ -196,20 +198,44 @@ export function PortfolioPanel(): React.ReactElement {
   // Non-PDF members open with the OS default app:
   // extract to the same managed dir the in-app open uses, then a Rust
   // command scoped to THAT dir shell-opens it — never an arbitrary path.
+  // The document chose the file, and the system runs whatever handles its
+  // type, so the reader confirms by name first. Without the app's dialog
+  // there is no way to ask, and nothing opens.
   const handleOpenMemberExternal = useCallback(
     async (name: string) => {
       if (!activeFile) return;
+      const handlers = getCommandContext()?.app ?? null;
       setBusy(true);
-      setStatus(tChrome('panel.portfolio.opening'));
       try {
-        const dir = await app.portfolioMemberDir(activeFile.path);
-        const r = await call('extract_member_to_dir', {
-          file: activeFile.workingPath,
-          name,
-          dest_dir: dir,
+        const outcome = await openMemberExternally(name, {
+          confirm: (shownName) => (handlers
+            ? handlers.confirmAction(
+              tChrome('panel.portfolio.openOsConfirmTitle'),
+              tChrome('panel.portfolio.openOsConfirm', { name: shownName }),
+              tChrome('panel.portfolio.openBtn'),
+            )
+            : Promise.resolve(false)),
+          extract: async () => {
+            setStatus(tChrome('panel.portfolio.opening'));
+            const dir = await app.portfolioMemberDir(activeFile.path);
+            const r = await call('extract_member_to_dir', {
+              file: activeFile.workingPath,
+              name,
+              dest_dir: dir,
+            });
+            return (r as unknown as { output: string }).output;
+          },
+          open: (path) => app.openPortfolioMemberFile(path),
+          offerReveal: () => (handlers
+            ? handlers.confirmAction(
+              tChrome('panel.portfolio.openOsRefusedTitle'),
+              tChrome('panel.portfolio.openOsRefused'),
+              tChrome('chrome.recent.reveal'),
+            )
+            : Promise.resolve(false)),
+          reveal: (path) => file.reveal(path),
         });
-        await app.openPortfolioMemberFile((r as unknown as { output: string }).output);
-        setStatus(tChrome('panel.portfolio.openedExternally', { name }));
+        setStatus(outcome === 'opened' ? tChrome('panel.portfolio.openedExternally', { name }) : '');
       } catch (e: unknown) {
         setStatus(tChrome('panel.common.error', { message: e instanceof Error ? e.message : String(e) }));
       } finally {
@@ -239,7 +265,7 @@ export function PortfolioPanel(): React.ReactElement {
 
   const handleSaveMember = useCallback(
     async (name: string) => {
-      const output = await saveFile(name);
+      const output = await saveFile(attachmentSaveName(name));
       if (!output) return;
       await saveMemberTo(name, output).catch(() => {});
     },

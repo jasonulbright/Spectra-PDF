@@ -228,7 +228,7 @@ import {
   sweepDeadRecents,
 } from './lib/recent-files';
 import { claimPaths, createClaimHolds, departedImportSources, downgradeImportSourceClaims, releasePaths, retainedImportSources, soleOwner, type ClaimRefusal } from './lib/window-claims';
-import { confirmDirtySnapshots, dirtyPromptSnapshots, sameDirtyPromptSnapshot, saveListedFiles, type DirtyPromptSnapshot } from './lib/dirty-prompt';
+import { confirmDirtySnapshots, dirtyPromptSnapshots, sameDirtyPromptSnapshot, saveAsKeepingLaterEdits, saveKeepingLaterEdits, saveListedFiles, type DirtyPromptSnapshot } from './lib/dirty-prompt';
 import { createOpenFlights, createPathOperationLock, openPathOnce } from './lib/open-flights';
 import { pendingOpens, type PendingOpenHandle } from './lib/pending-opens';
 import { usePendingOpens } from './hooks/usePendingOpens';
@@ -3146,9 +3146,15 @@ function AppContent(): React.ReactElement {
       return;
     }
     if (!(await commitOrAbort([activeFile.workingPath]))) return;
-    if (!(await saveOrReport(activeFile.workingPath, activeFile.path))) return;
-    dispatch({ type: 'MARK_SAVED', path: activeFile.path });
-  }, [activeFile, dispatch, commitOrAbort, saveOrReport]);
+    // An edit that lands while the file is being written is not in what was
+    // written, so it stays unsaved.
+    const saved = await saveKeepingLaterEdits(
+      readState,
+      activeFile.path,
+      async () => await saveOrReport(activeFile.workingPath, activeFile.path),
+    );
+    if (saved.markSaved) dispatch({ type: 'MARK_SAVED', path: activeFile.path });
+  }, [activeFile, readState, dispatch, commitOrAbort, saveOrReport]);
 
   // Saves every listed file that holds unsaved changes. A document whose Save
   // routes to Save As (downloaded from an address) gets its own Save As
@@ -3193,8 +3199,17 @@ function AppContent(): React.ReactElement {
       }
       granted = claim.granted;
       if (!(await commitOrAbort([file.workingPath]))) return false;
-      if (!(await saveOrReport(file.workingPath, dest))) return false;
-      dispatch({ type: 'MARK_SAVED', path: file.path });
+      // The tab stays on the original, which this did not write, so it stays
+      // unsaved with its undo history unless the copy was its save.
+      const saved = await saveAsKeepingLaterEdits(
+        readState,
+        file.path,
+        dest,
+        saveRouteFor(file) === 'saveAs',
+        async () => await saveOrReport(file.workingPath, dest),
+      );
+      if (!saved.written) return false;
+      if (saved.markSaved) dispatch({ type: 'MARK_SAVED', path: file.path });
       return true;
     } finally {
       claimHolds.current.drop([dest]);
@@ -3795,6 +3810,7 @@ function AppContent(): React.ReactElement {
       runLinkEdit(path, 'set_link_appearance', { page, index, appearance }),
     removeLink: (path, page, index) => runLinkEdit(path, 'delete_link', { page, index }),
     confirmPageEdit,
+    confirmAction: showActionConfirm,
   };
   const commandHandlersRef = useRef(commandHandlers);
   commandHandlersRef.current = commandHandlers;
@@ -3857,6 +3873,7 @@ function AppContent(): React.ReactElement {
         h.current.restyleLink(path, page, index, appearance),
       removeLink: (path, page, index) => h.current.removeLink(path, page, index),
       confirmPageEdit: (paths, delta) => h.current.confirmPageEdit(paths, delta),
+      confirmAction: (title, message, affirmLabel) => h.current.confirmAction(title, message, affirmLabel),
     });
     setCommandStateSource(() => ({ state: readState(), dispatch }));
     return () => {
