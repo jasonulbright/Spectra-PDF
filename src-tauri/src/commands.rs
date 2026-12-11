@@ -224,7 +224,7 @@ pub async fn open_portfolio_member_file(app: AppHandle, path: String) -> Result<
     if !canonical.is_file() {
         return Err(format!("Member file not found: {}", canonical.display()));
     }
-    if !is_openable_member_type(&canonical) {
+    if !is_openable_member_type(&canonical) || windows_calls_dangerous(&canonical) {
         // The window maps this exact text to its own message and offers to
         // show the file in its folder instead.
         return Err(UNSAFE_MEMBER_TYPE.to_string());
@@ -289,6 +289,26 @@ fn mark_from_internet(path: &Path) {
 
 #[cfg(not(windows))]
 fn mark_from_internet(_path: &Path) {}
+
+/// Whether Windows itself lists this file's type as dangerous to open
+/// (`AssocIsDangerous`). The fixed list above already leaves such types out;
+/// this is a second check against a machine where a listed type was given a
+/// handler that runs code, such as a script host for `.txt`.
+#[cfg(windows)]
+fn windows_calls_dangerous(path: &Path) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::AssocIsDangerous;
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return true;
+    };
+    let assoc = HSTRING::from(format!(".{ext}").as_str());
+    unsafe { AssocIsDangerous(&assoc) }.as_bool()
+}
+
+#[cfg(not(windows))]
+fn windows_calls_dangerous(_path: &Path) -> bool {
+    false
+}
 
 // ── File dialogs ──────────────────────────────────────────────────────────
 
@@ -3427,6 +3447,18 @@ mod tests {
         assert_eq!(super::save_filter(Some("notes.txt")).0, "All Files");
         assert_eq!(super::save_filter(Some(r"C:\out\photo.JPG")).1, &["*"]);
         assert_eq!(super::save_filter(Some("scan.PDF")).0, "PDF Files");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_lists_a_script_type_as_dangerous() {
+        // A sanity check of the second gate on the machine that runs the
+        // shell-open; the type list keeps these out on its own as well.
+        use super::windows_calls_dangerous;
+        assert!(windows_calls_dangerous(Path::new("C:/x/a.exe")));
+        assert!(windows_calls_dangerous(Path::new("C:/x/a.js")));
+        assert!(windows_calls_dangerous(Path::new("C:/x/noextension")));
+        assert!(!windows_calls_dangerous(Path::new("C:/x/a.pdf")));
     }
 
     #[test]
