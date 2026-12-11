@@ -2691,6 +2691,7 @@ export const PANEL_STRINGS = {
   'panel.settings.gsRecheck': 'Check again',
   'panel.settings.gsChecking': 'Checking…',
   'panel.settings.gsDetail': 'Details: {{detail}}',
+  'panel.settings.gsNotGhostscriptName': 'This file is not named like a Ghostscript program, so it was not run.',
   'panel.settings.gsWhereToGet': 'Ghostscript is available from ghostscript.com.',
   'panel.settings.gsLicense':
     'Ghostscript is a separate program that Spectra PDF runs as a separate process; it is listed in the third-party notices.',
@@ -2710,6 +2711,7 @@ export const PANEL_STRINGS = {
   'panel.settings.audiverisUseDiscovered': 'Use the Audiveris found on this PC',
   'panel.settings.audiverisRecheck': 'Check again',
   'panel.settings.audiverisDetail': 'Details: {{detail}}',
+  'panel.settings.audiverisNotAudiverisName': 'This file is not named like an Audiveris program, so it was not run.',
   'panel.settings.audiverisOcrLanguages': 'OCR languages installed in Audiveris: {{languages}}',
   'panel.settings.audiverisUsedFor':
     'Used by Recognize Music (Scan & OCR) to turn printed sheet music into MusicXML.',

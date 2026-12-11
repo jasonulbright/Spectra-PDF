@@ -21,6 +21,9 @@ export const AUDIVERIS_NOT_CONFIGURED = 'not-configured';
 export const AUDIVERIS_NOT_EXECUTABLE = 'not-executable';
 export const AUDIVERIS_PROBE_FAILED = 'probe-failed';
 export const AUDIVERIS_VERSION_BELOW_MINIMUM = 'version-below-minimum';
+/** The detail Rust gives when a saved path does not name Audiveris. The
+ * panel shows its own translated line in its place. */
+export const AUDIVERIS_NOT_AUDIVERIS_NAME = 'this program name is not an Audiveris name';
 
 const KINDS: readonly AudiverisKind[] = [
   AUDIVERIS_READY,
