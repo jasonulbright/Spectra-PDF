@@ -150,6 +150,63 @@ class TestActionChains:
             assert str(pdf.pages[0].obj.AA.O.S) == "/GoTo"
         assert _counts(audit_hidden_information(out))["javascript"] == 0
 
+    @pytest.mark.timeout(60)
+    def test_a_next_array_that_repeats_one_action_is_charged_per_entry(self, tmp_dir):
+        # One action named 200,000 times: one node, but every entry is a step.
+        def mutate(pdf):
+            action = _goto(pdf)
+            action.Next = Array([action] * 200_000)
+            pdf.Root.OpenAction = action
+
+        src = _doc(os.path.join(tmp_dir, "repeat.pdf"), mutate)
+        started = time.monotonic()
+        result = audit_hidden_information(src)
+        assert time.monotonic() - started < 10
+        assert _row(result, "links_and_actions").get("unreadable") is True
+        out = os.path.join(tmp_dir, "out.pdf")
+        with pytest.raises(ValueError, match="could not read"):
+            sanitize_pdf(src, out, categories=["links_and_actions"])
+        assert not os.path.exists(out)
+
+    def test_repeated_entries_under_the_limit_still_walk_and_strip(self, tmp_dir, monkeypatch):
+        monkeypatch.setattr(sanitize, "MAX_CHAIN_EDGES", 100)
+
+        def mutate(pdf):
+            script = pdf.make_indirect(Dictionary(S=Name.JavaScript, JS=String("app.alert(1)")))
+            action = _goto(pdf, Next=Array([script] * 50))
+            pdf.Root.OpenAction = action
+
+        src = _doc(os.path.join(tmp_dir, "under.pdf"), mutate)
+        assert _counts(audit_hidden_information(src))["javascript"] == 1
+        out = os.path.join(tmp_dir, "out.pdf")
+        sanitize_pdf(src, out, categories=["javascript"])
+        assert _open_action_kinds(out) == ["/GoTo"]
+
+    def test_a_removed_head_with_several_branches_leaves_one_action(self, tmp_dir):
+        # The open action is a script whose /Next names two kept actions. The
+        # slot takes one action dictionary, never an array.
+        def mutate(pdf):
+            first = pdf.make_indirect(Dictionary(S=Name.Named, N=Name.FirstPage))
+            second = _goto(pdf)
+            pdf.Root.OpenAction = pdf.make_indirect(
+                Dictionary(S=Name.JavaScript, JS=String("app.alert(1)"), Next=Array([first, second]))
+            )
+            pdf.pages[0].obj.A = pdf.make_indirect(
+                Dictionary(S=Name.JavaScript, JS=String("app.alert(2)"), Next=Array([first, second]))
+            )
+            pdf.pages[0].obj.AA = Dictionary(O=first)
+
+        src = _doc(os.path.join(tmp_dir, "branches.pdf"), mutate)
+        out = os.path.join(tmp_dir, "out.pdf")
+        sanitize_pdf(src, out, categories=["javascript"])
+        with pikepdf.open(out) as pdf:
+            assert isinstance(pdf.Root.OpenAction, Dictionary)
+            assert isinstance(pdf.pages[0].obj.A, Dictionary)
+            # The shared first action is not changed for its other owner.
+            assert "/Next" not in pdf.pages[0].obj.AA.O
+        assert _open_action_kinds(out) == ["/Named", "/GoTo"]
+        assert _counts(audit_hidden_information(out))["javascript"] == 0
+
     def test_a_chain_past_the_walk_limit_is_unreadable_and_refused(self, tmp_dir, monkeypatch):
         monkeypatch.setattr(sanitize, "MAX_CHAIN_ACTIONS", 50)
 

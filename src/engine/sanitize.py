@@ -86,6 +86,9 @@ HARMLESS_ACTIONS = frozenset(
 # is reported unreadable rather than partly read.
 MAX_CHAIN_ACTIONS = 10_000
 MAX_ACTION_VISITS = 500_000
+# `/Next` entries followed by one walk, repeats included: an array of the
+# same reference a million times is one action but a million steps.
+MAX_CHAIN_EDGES = 100_000
 
 # The most decoded bytes read from one embedded file to report its size. Past
 # it the size the file declares is reported instead.
@@ -651,13 +654,27 @@ def _node_key(obj, keep: list):
     return ("direct", id(obj))
 
 
-def _next_entries(action) -> list:
+def _next_entries(action, budget: _ActionBudget | None = None) -> list:
+    """The actions an action's `/Next` names, in order.
+
+    Every entry costs a step of `budget`, repeats included, and an array
+    longer than a chain may be raises before it is copied, so a `/Next`
+    that names one action a million times cannot outrun the limits."""
     nxt = action.get("/Next")
     if isinstance(nxt, pikepdf.Dictionary):
-        return [nxt]
-    if isinstance(nxt, pikepdf.Array):
-        return list(nxt)
-    return []
+        entries = [nxt]
+    elif isinstance(nxt, pikepdf.Array):
+        if len(nxt) > MAX_CHAIN_EDGES:
+            raise _TooManyActions(
+                f"an action names more than {MAX_CHAIN_EDGES} next actions"
+            )
+        entries = list(nxt)
+    else:
+        return []
+    if budget is not None:
+        for _entry in entries:
+            budget.charge()
+    return entries
 
 
 def _action_chain(action, budget: _ActionBudget | None = None):
@@ -672,6 +689,7 @@ def _action_chain(action, budget: _ActionBudget | None = None):
     seen: set = set()
     keep: list = []
     stack = [action]
+    edges = 0
     while stack:
         node = stack.pop()
         if not isinstance(node, pikepdf.Dictionary):
@@ -687,7 +705,13 @@ def _action_chain(action, budget: _ActionBudget | None = None):
         if budget is not None:
             budget.charge()
         yield node
-        stack.extend(reversed(_next_entries(node)))
+        entries = _next_entries(node, budget)
+        edges += len(entries)
+        if edges > MAX_CHAIN_EDGES:
+            raise _TooManyActions(
+                f"an action chain names more than {MAX_CHAIN_EDGES} next actions"
+            )
+        stack.extend(reversed(entries))
 
 
 def _detect_javascript(pdf, page_numbers):
@@ -1271,6 +1295,7 @@ def _strip_actions(action, matches, budget: _ActionBudget | None = None):
     done: dict = {}
     in_progress: set = set()
     removed = 0
+    edges = 0
     stack = [(action, None)]
     while stack:
         node, entries = stack.pop()
@@ -1285,22 +1310,40 @@ def _strip_actions(action, matches, budget: _ActionBudget | None = None):
                 )
             if budget is not None:
                 budget.charge()
-            entries = _next_entries(node)
+            entries = _next_entries(node, budget)
+            edges += len(entries)
+            if edges > MAX_CHAIN_EDGES:
+                raise _TooManyActions(
+                    f"an action chain names more than {MAX_CHAIN_EDGES} next actions"
+                )
             stack.append((node, entries))
             for entry in reversed(entries):
                 if isinstance(entry, pikepdf.Dictionary):
                     stack.append((entry, None))
             continue
         following: list = []
+        placed: set = set()
+
+        def place(item):
+            # One place per action: an action spliced in from several
+            # removed links still runs once at its first place, which also
+            # keeps the rebuilt arrays from growing past the chain itself.
+            if isinstance(item, pikepdf.Dictionary):
+                item_key = _node_key(item, keep)
+                if item_key in placed:
+                    return
+                placed.add(item_key)
+            following.append(item)
+
         for entry in entries:
             if not isinstance(entry, pikepdf.Dictionary):
-                following.append(entry)
                 continue
             entry_key = _node_key(entry, keep)
             if entry_key in done:
-                following.extend(done[entry_key])
+                for item in done[entry_key]:
+                    place(item)
             elif not matches(entry):
-                following.append(entry)
+                place(entry)
         in_progress.discard(key)
         if matches(node):
             removed += 1
@@ -1319,7 +1362,23 @@ def _strip_actions(action, matches, budget: _ActionBudget | None = None):
         return None, removed
     if len(result) == 1:
         return result[0], removed
-    return pikepdf.Array(result), removed
+    return _one_action(result), removed
+
+
+def _one_action(actions: list):
+    """One action that runs `actions` in order, for a slot that takes a
+    single action dictionary (`/OpenAction`, `/A`, an `/AA` trigger).
+
+    The first action is copied, not changed, because other owners may share
+    it; the copy runs what the first ran and then the rest."""
+    first, rest = actions[0], actions[1:]
+    head = pikepdf.Dictionary({str(k): first[k] for k in first.keys()})
+    following = _next_entries(first) + list(rest)
+    if len(following) == 1:
+        head["/Next"] = following[0]
+    else:
+        head["/Next"] = pikepdf.Array(following)
+    return head
 
 
 def _strip_action_slot(container, key, matches, budget: _ActionBudget | None = None) -> int:
