@@ -86,6 +86,12 @@ export async function loadDocument(buffer: PdfBuffer, password?: string): Promis
     worker,
     useWorkerFetch: false,
     useSystemFonts: true,
+    // The document is untrusted input, and XFA rendering builds live HTML
+    // from it. Stated rather than left to the default so a pdf.js upgrade
+    // that changed the default could not turn it on; an XFA form shows its
+    // AcroForm fields, which the engine reads and fills. (pdf.js 6 has no
+    // eval path, and so no `isEvalSupported` option, to turn off.)
+    enableXfa: false,
     ...ASSET_URLS,
     ...(password !== undefined ? { password } : {}),
   });

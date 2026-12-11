@@ -342,67 +342,165 @@ export function printx(mask: string, source: unknown): string {
   return out.join('');
 }
 
-const SCAND_TOKENS = /(mmmm|mmm|mm|m|dddd|ddd|dd|d|yyyy|yy|HH|H|hh|h|MM|M|ss|s|tt|t)/g;
-const REGEX_ESCAPE = /[.*+\-?^${}()|[\]\\]/g;
+const SCAND_TOKENS = ['mmmm', 'mmm', 'mm', 'm', 'dddd', 'ddd', 'dd', 'd', 'yyyy', 'yy',
+  'HH', 'H', 'hh', 'h', 'MM', 'M', 'ss', 's', 'tt', 't'] as const;
+type ScandToken = typeof SCAND_TOKENS[number];
 
 interface ScandData {
   year: number; month: number; day: number;
   hours: number; minutes: number; seconds: number; am: boolean | null;
 }
 
-function scandParts(mask: string): [string, ((value: string, data: ScandData) => void)[]] {
-  const handlers: Record<string, [string, (value: string, data: ScandData) => void]> = {
-    mmmm: [`(${MONTHS.join('|')})`, (v, d) => { d.month = MONTHS.indexOf(v); }],
-    mmm: [`(${MONTHS.map((m) => m.slice(0, 3)).join('|')})`,
-      (v, d) => { d.month = MONTHS.findIndex((m) => m.slice(0, 3) === v); }],
-    mm: ['(\\d{2})', (v, d) => { d.month = Number.parseInt(v, 10) - 1; }],
-    m: ['(\\d{1,2})', (v, d) => { d.month = Number.parseInt(v, 10) - 1; }],
-    // `dddd`/`ddd` assign the WEEKDAY index to the day of month in the
-    // reference. Reproduced: a mask using them parses the same way here.
-    dddd: [`(${DAYS.join('|')})`, (v, d) => { d.day = DAYS.indexOf(v); }],
-    ddd: [`(${DAYS.map((x) => x.slice(0, 3)).join('|')})`,
-      (v, d) => { d.day = DAYS.findIndex((x) => x.slice(0, 3) === v); }],
-    dd: ['(\\d{2})', (v, d) => { d.day = Number.parseInt(v, 10); }],
-    d: ['(\\d{1,2})', (v, d) => { d.day = Number.parseInt(v, 10); }],
-    yyyy: ['(\\d{4})', (v, d) => { d.year = Number.parseInt(v, 10); }],
-    yy: ['(\\d{2})', (v, d) => { d.year = 2000 + Number.parseInt(v, 10); }],
-    HH: ['(\\d{2})', (v, d) => { d.hours = Number.parseInt(v, 10); }],
-    H: ['(\\d{1,2})', (v, d) => { d.hours = Number.parseInt(v, 10); }],
-    hh: ['(\\d{2})', (v, d) => { d.hours = Number.parseInt(v, 10); }],
-    h: ['(\\d{1,2})', (v, d) => { d.hours = Number.parseInt(v, 10); }],
-    MM: ['(\\d{2})', (v, d) => { d.minutes = Number.parseInt(v, 10); }],
-    M: ['(\\d{1,2})', (v, d) => { d.minutes = Number.parseInt(v, 10); }],
-    ss: ['(\\d{2})', (v, d) => { d.seconds = Number.parseInt(v, 10); }],
-    s: ['(\\d{1,2})', (v, d) => { d.seconds = Number.parseInt(v, 10); }],
-    tt: ['([aApP][mM])', (v, d) => { d.am = v[0] === 'a' || v[0] === 'A'; }],
-    t: ['([aApP])', (v, d) => { d.am = v === 'a' || v === 'A'; }],
+/** One piece of a parsed mask: what text it accepts at a position, in the
+ * order a backtracking regex would try them, and what a match sets. */
+interface ScandPart {
+  options: (text: string, at: number) => string[];
+  action: ((value: string, data: ScandData) => void) | null;
+}
+
+function isAsciiDigit(ch: string): boolean {
+  return ch >= '0' && ch <= '9';
+}
+
+/** A run of `min`..`max` ASCII digits, longest first — the order `\d{min,max}`
+ * tries them. */
+function digits(min: number, max: number): ScandPart['options'] {
+  return (text, at) => {
+    let run = 0;
+    while (run < max && at + run < text.length && isAsciiDigit(text[at + run])) run += 1;
+    const out: string[] = [];
+    for (let width = run; width >= min; width -= 1) out.push(text.slice(at, at + width));
+    return out;
   };
-  const actions: ((value: string, data: ScandData) => void)[] = [];
-  const escaped = mask.replace(REGEX_ESCAPE, '\\$&');
-  const pattern = escaped.replace(SCAND_TOKENS, (token) => {
-    const [source, action] = handlers[token];
-    actions.push(action);
-    return source;
-  });
-  return [pattern, actions];
+}
+
+/** One of a fixed list of words, in list order — the order an alternation
+ * tries them. Case-sensitive, as the regex was. */
+function oneOf(words: readonly string[]): ScandPart['options'] {
+  return (text, at) => words.filter((word) => text.startsWith(word, at));
+}
+
+function literal(chars: string): ScandPart['options'] {
+  return (text, at) => (text.startsWith(chars, at) ? [chars] : []);
+}
+
+const AM_PM = 'aApP';
+
+const SCAND_HANDLERS: Record<ScandToken, ScandPart> = {
+  mmmm: { options: oneOf(MONTHS), action: (v, d) => { d.month = MONTHS.indexOf(v); } },
+  mmm: {
+    options: oneOf(MONTHS.map((m) => m.slice(0, 3))),
+    action: (v, d) => { d.month = MONTHS.findIndex((m) => m.slice(0, 3) === v); },
+  },
+  mm: { options: digits(2, 2), action: (v, d) => { d.month = Number.parseInt(v, 10) - 1; } },
+  m: { options: digits(1, 2), action: (v, d) => { d.month = Number.parseInt(v, 10) - 1; } },
+  // `dddd`/`ddd` assign the WEEKDAY index to the day of month in the
+  // reference. Reproduced: a mask using them parses the same way here.
+  dddd: { options: oneOf(DAYS), action: (v, d) => { d.day = DAYS.indexOf(v); } },
+  ddd: {
+    options: oneOf(DAYS.map((x) => x.slice(0, 3))),
+    action: (v, d) => { d.day = DAYS.findIndex((x) => x.slice(0, 3) === v); },
+  },
+  dd: { options: digits(2, 2), action: (v, d) => { d.day = Number.parseInt(v, 10); } },
+  d: { options: digits(1, 2), action: (v, d) => { d.day = Number.parseInt(v, 10); } },
+  yyyy: { options: digits(4, 4), action: (v, d) => { d.year = Number.parseInt(v, 10); } },
+  yy: { options: digits(2, 2), action: (v, d) => { d.year = 2000 + Number.parseInt(v, 10); } },
+  HH: { options: digits(2, 2), action: (v, d) => { d.hours = Number.parseInt(v, 10); } },
+  H: { options: digits(1, 2), action: (v, d) => { d.hours = Number.parseInt(v, 10); } },
+  hh: { options: digits(2, 2), action: (v, d) => { d.hours = Number.parseInt(v, 10); } },
+  h: { options: digits(1, 2), action: (v, d) => { d.hours = Number.parseInt(v, 10); } },
+  MM: { options: digits(2, 2), action: (v, d) => { d.minutes = Number.parseInt(v, 10); } },
+  M: { options: digits(1, 2), action: (v, d) => { d.minutes = Number.parseInt(v, 10); } },
+  ss: { options: digits(2, 2), action: (v, d) => { d.seconds = Number.parseInt(v, 10); } },
+  s: { options: digits(1, 2), action: (v, d) => { d.seconds = Number.parseInt(v, 10); } },
+  tt: {
+    options: (text, at) => (at + 1 < text.length && AM_PM.includes(text[at])
+      && (text[at + 1] === 'm' || text[at + 1] === 'M') ? [text.slice(at, at + 2)] : []),
+    action: (v, d) => { d.am = v[0] === 'a' || v[0] === 'A'; },
+  },
+  t: {
+    options: (text, at) => (at < text.length && AM_PM.includes(text[at]) ? [text[at]] : []),
+    action: (v, d) => { d.am = v === 'a' || v === 'A'; },
+  },
+};
+
+/** Split a mask into tokens and literal runs, taking the first token in
+ * `SCAND_TOKENS` order at each position, as the reference's token regex does. */
+function scandParts(mask: string): ScandPart[] {
+  const parts: ScandPart[] = [];
+  let pending = '';
+  let i = 0;
+  while (i < mask.length) {
+    const token = SCAND_TOKENS.find((t) => mask.startsWith(t, i));
+    if (token === undefined) {
+      pending += mask[i];
+      i += 1;
+      continue;
+    }
+    if (pending !== '') parts.push({ options: literal(pending), action: null });
+    pending = '';
+    parts.push(SCAND_HANDLERS[token]);
+    i += token.length;
+  }
+  if (pending !== '') parts.push({ options: literal(pending), action: null });
+  return parts;
+}
+
+/** Match the whole text against the parts and return each part's text, or null.
+ *
+ * The reference builds a regex from the mask, and adjacent variable-width
+ * tokens like `hM` repeated make a backtracking regex take exponential time on
+ * a long digit string, which froze the window. This walks the same choices in
+ * the same order, so it finds the same match the regex would, but remembers
+ * every (part, position) it has already seen fail and never tries it again.
+ * Each pair is entered at most once, so the work is bounded by
+ * parts x text length x choices per part. An explicit stack keeps a long mask
+ * from exhausting the call stack. */
+function matchParts(parts: readonly ScandPart[], text: string): string[] | null {
+  if (parts.length === 0) return text.length === 0 ? [] : null;
+  const stride = text.length + 1;
+  const failed = new Set<number>();
+  const captured: string[] = new Array<string>(parts.length);
+  const positions: number[] = [0];
+  const choices: string[][] = [parts[0].options(text, 0)];
+  const next: number[] = [0];
+  while (positions.length > 0) {
+    const depth = positions.length - 1;
+    const at = positions[depth];
+    if (next[depth] >= choices[depth].length) {
+      failed.add(depth * stride + at);
+      positions.pop();
+      choices.pop();
+      next.pop();
+      continue;
+    }
+    const choice = choices[depth][next[depth]];
+    next[depth] += 1;
+    captured[depth] = choice;
+    const after = at + choice.length;
+    if (depth + 1 === parts.length) {
+      if (after === text.length) return captured;
+      continue;
+    }
+    if (failed.has((depth + 1) * stride + after)) continue;
+    positions.push(after);
+    choices.push(parts[depth + 1].options(text, after));
+    next.push(0);
+  }
+  return null;
 }
 
 export function scand(mask: string | number, text: string, strict = false): CivilDate | null {
   if (mask === 0) return scand('D:yyyymmddHHMMss', text);
   if (mask === 1) return scand('yyyy.mm.dd HH:MM:ss', text);
   if (mask === 2) return scand('m/d/yy h:MM:ss tt', text);
-  const [pattern, actions] = scandParts(String(mask));
-  let match: RegExpExecArray | null = null;
-  try {
-    match = new RegExp(`^(?:${pattern})$`).exec(text);
-  } catch {
-    match = null;
-  }
-  if (match === null || match.length !== actions.length + 1) {
+  const parts = scandParts(String(mask));
+  const match = matchParts(parts, text);
+  if (match === null) {
     return strict ? null : guessDate(String(mask), text);
   }
   const data: ScandData = { year: 2000, month: 0, day: 1, hours: 0, minutes: 0, seconds: 0, am: null };
-  actions.forEach((action, i) => action(match![i + 1], data));
+  parts.forEach((part, i) => part.action?.(match[i], data));
   if (data.am !== null) data.hours = (data.hours % 12) + (data.am ? 0 : 12);
   return civil(data.year, data.month, data.day, data.hours, data.minutes, data.seconds);
 }

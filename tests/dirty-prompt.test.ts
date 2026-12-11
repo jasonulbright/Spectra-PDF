@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { confirmDirtySnapshots, dirtyPromptSnapshots, sameDirtyPromptSnapshot, saveKeepingLaterEdits, saveListedFiles, unconfirmedDirtySnapshots } from '../src/renderer/lib/dirty-prompt';
+import { confirmDirtySnapshots, dirtyPromptSnapshots, sameDirtyPromptSnapshot, saveAsKeepingLaterEdits, saveKeepingLaterEdits, saveListedFiles, unconfirmedDirtySnapshots } from '../src/renderer/lib/dirty-prompt';
 import { appReducer, initialState } from '../src/renderer/state/reducer';
 import type { AppState, OpenDocument, OpenFile, PageRef, PdfBuffer } from '../src/renderer/state/types';
 
@@ -143,6 +143,51 @@ describe('saving in place keeps edits made during the write', () => {
   it('marks nothing when the write is refused', async () => {
     const state = dirtyState(1);
     expect(await saveKeepingLaterEdits(() => state, 'a.pdf', async () => false)).toEqual({ written: false, markSaved: false });
+  });
+});
+
+describe('Save As keeps the original unsaved', () => {
+  const dirtyState = (editRevision: number): AppState => ({
+    ...initialState,
+    files: new Map([['a.pdf', { ...file('a.pdf', new Uint8Array([1]) as unknown as PdfBuffer), dirty: true, editRevision }]]),
+  });
+
+  it('writes the copy and leaves the original unsaved, with its undo history', async () => {
+    const state = dirtyState(1);
+    const written: string[] = [];
+    const result = await saveAsKeepingLaterEdits(() => state, 'a.pdf', 'copy.pdf', false, async () => {
+      written.push('copy.pdf');
+      return true;
+    });
+    expect(result).toEqual({ written: true, markSaved: false });
+    expect(written).toEqual(['copy.pdf']);
+  });
+
+  it('marks saved when the user chose the document’s own file', async () => {
+    const state = dirtyState(1);
+    expect(await saveAsKeepingLaterEdits(() => state, 'a.pdf', 'a.pdf', false, async () => true))
+      .toEqual({ written: true, markSaved: true });
+  });
+
+  it('marks a downloaded document saved, since the copy is its only save', async () => {
+    const state = dirtyState(1);
+    expect(await saveAsKeepingLaterEdits(() => state, 'a.pdf', 'kept.pdf', true, async () => true))
+      .toEqual({ written: true, markSaved: true });
+  });
+
+  it('keeps an edit made during a downloaded document’s Save As unsaved', async () => {
+    let state = dirtyState(1);
+    const result = await saveAsKeepingLaterEdits(() => state, 'a.pdf', 'kept.pdf', true, async () => {
+      state = dirtyState(2);
+      return true;
+    });
+    expect(result).toEqual({ written: true, markSaved: false });
+  });
+
+  it('reports a refused write', async () => {
+    const state = dirtyState(1);
+    expect(await saveAsKeepingLaterEdits(() => state, 'a.pdf', 'copy.pdf', false, async () => false))
+      .toEqual({ written: false, markSaved: false });
   });
 });
 

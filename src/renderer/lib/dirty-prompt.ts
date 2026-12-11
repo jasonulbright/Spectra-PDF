@@ -77,6 +77,26 @@ export async function saveKeepingLaterEdits(
   return { written: true, markSaved: !!before && !!after && sameDirtyPromptSnapshot(before, after) };
 }
 
+/**
+ * Save As: write a copy to `dest` and report whether the document may be
+ * marked saved. The document stays on its own file, which the copy did not
+ * touch, so its edits and its undo history stay with it. Two cases are a save
+ * of the document after all: the user picked the document's own file, and a
+ * document downloaded from an address (`copyIsItsSave`), which has no file of
+ * the user's underneath it and is only ever saved this way. Those keep edits
+ * made during the write unsaved, as a save in place does.
+ */
+export async function saveAsKeepingLaterEdits(
+  readState: () => AppState,
+  path: string,
+  dest: string,
+  copyIsItsSave: boolean,
+  write: () => Promise<boolean>,
+): Promise<{ written: boolean; markSaved: boolean }> {
+  if (copyIsItsSave || dest === path) return saveKeepingLaterEdits(readState, path, write);
+  return { written: await write(), markSaved: false };
+}
+
 export interface SaveFilesIo {
   /** How `path` saves, or null when it is no longer open. */
   route: (path: string) => 'save' | 'saveAs' | null;
