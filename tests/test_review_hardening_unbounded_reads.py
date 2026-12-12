@@ -300,3 +300,112 @@ def test_an_ordinary_catalog_xmp_still_reads_its_claim():
         b'pdfaid:part="2" pdfaid:conformance="B"/></rdf:RDF></x:xmpmeta>'
     )
     assert pdf_save.pdfa_claim(pdf) == 2
+
+
+# ── a color space named through the resources is counted as what it names ──
+
+
+def test_an_image_color_space_named_through_the_resources_is_resolved():
+    from engine.mrc_classify import _image_refusal, image_too_large
+
+    pdf = pikepdf.new()
+    tint = pdf.make_stream(b"{}")
+    devicen = Array([Name.DeviceN, Array([Name.Cyan, Name.Spot]), Name.DeviceCMYK, tint])
+    icc = pdf.make_stream(b"")
+    icc.N = 8
+    resources = Dictionary(ColorSpace=Dictionary(
+        Spot=devicen, Wide=Array([Name.ICCBased, icc]), Plain=Name.DeviceRGB,
+        Hop=Name("/Wide"), Loop=Name("/Loop"),
+    ))
+    assert "DeviceN" in _image_refusal(_image(pdf, Name("/Spot")), resources=resources)
+    assert "more than four" in _image_refusal(_image(pdf, Name("/Hop")), resources=resources)
+    assert image_too_large(_image(pdf, Name("/Wide"), 8000, 8000), resources)
+    assert image_too_large(_image(pdf, Name("/Hop"), 8000, 8000), resources)
+    assert _image_refusal(_image(pdf, Name("/Plain")), resources=resources) is None
+    assert not image_too_large(_image(pdf, Name("/Plain"), 8000, 8000), resources)
+    # A name that resolves to nothing, or only to itself, is refused and
+    # cannot be measured.
+    for name in ("/Loop", "/Missing"):
+        assert "not defined" in _image_refusal(_image(pdf, Name(name)), resources=resources)
+        assert image_too_large(_image(pdf, Name(name), 100, 100), resources)
+    assert "not defined" in _image_refusal(_image(pdf, Name("/Spot")))
+
+
+def test_the_classifier_resolves_a_named_page_image_color_space(tmp_dir):
+    from engine.mrc_classify import classify_page
+
+    pdf = pikepdf.new()
+    pdf.add_blank_page(page_size=(612, 792))
+    tint = pdf.make_stream(b"{}")
+    devicen = Array([Name.DeviceN, Array([Name.Cyan, Name.Spot]), Name.DeviceCMYK, tint])
+    page = pdf.pages[0]
+    page.obj.Resources = Dictionary(
+        XObject=Dictionary(Im0=_image(pdf, Name("/Spot"), 200, 200)),
+        ColorSpace=Dictionary(Spot=devicen),
+    )
+    page.obj.Contents = pdf.make_stream(b"q 612 0 0 792 0 0 cm /Im0 Do Q")
+    candidate, decision = classify_page(pdf, page, 1)
+    assert candidate is None
+    assert "DeviceN" in decision
+
+
+# ── the raw read is bounded before it is copied ─────────────────────────────
+
+
+def _lying_length_pdf(path: str, payload: bytes, filler: int) -> str:
+    """A catalog XMP whose stored data runs `filler` bytes past a small Flate
+    packet while its /Length says 1, so qpdf recovers the real length."""
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    meta = pdf.make_stream(b"")
+    meta.write(zlib.compress(payload) + b"\x00" * filler, filter=Name.FlateDecode)
+    pdf.Root.Metadata = meta
+    pdf.save(path, compress_streams=False, stream_decode_level=pikepdf.StreamDecodeLevel.none,
+             object_stream_mode=pikepdf.ObjectStreamMode.disable, fix_metadata_version=False)
+    raw = open(path, "rb").read()
+    declared = f"/Length {len(zlib.compress(payload)) + filler}".encode()
+    assert raw.count(declared) == 1
+    with open(path, "wb") as handle:
+        handle.write(raw.replace(declared, b"/Length 1".ljust(len(declared)), 1))
+    return path
+
+
+_XMP = (
+    b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+    b'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+    b'<rdf:Description xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/" '
+    b'pdfaid:part="2" pdfaid:conformance="B"/></rdf:RDF></x:xmpmeta>'
+)
+
+
+def test_a_stored_size_past_the_ceiling_refuses_before_the_raw_read(tmp_dir, monkeypatch):
+    import engine.pdf_save as pdf_save
+    from engine.pdf_fonts import stored_size_bound
+
+    path = _lying_length_pdf(os.path.join(tmp_dir, "lying.pdf"), _XMP, 4 << 20)
+    with pikepdf.open(path) as pdf:
+        meta = pdf.Root.Metadata
+        assert int(meta.Length) == 1
+        assert stored_size_bound(pdf, meta) >= 4 << 20
+        # Without the document the old measure reads the whole raw stream and
+        # finds only the small packet.
+        assert decoded_within(meta, 1 << 20) is True
+        reads = []
+        real = pikepdf.Object.read_raw_bytes
+        monkeypatch.setattr(pikepdf.Object, "read_raw_bytes",
+                            lambda self, *a: reads.append(1) or real(self, *a))
+        assert decoded_within(meta, 1 << 20, pdf) is False
+        monkeypatch.setattr(pdf_save, "MAX_XMP_BYTES", 1 << 20)
+        assert pdf_save.pdfa_claim(pdf) == pdf_save.UNREADABLE
+        assert reads == []
+        # The patch does see a raw read when one happens.
+        decoded_within(meta, 1 << 20)
+        assert reads == [1]
+
+
+def test_a_recovered_stream_within_the_ceiling_still_reads(tmp_dir):
+    import engine.pdf_save as pdf_save
+
+    path = _lying_length_pdf(os.path.join(tmp_dir, "lying.pdf"), _XMP, 4096)
+    with pikepdf.open(path) as pdf:
+        assert pdf_save.pdfa_claim(pdf) == 2
