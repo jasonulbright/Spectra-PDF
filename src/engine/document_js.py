@@ -39,15 +39,16 @@ _BOM_LE = b"\xff\xfe"
 MAX_SCRIPT_BYTES = 2 * 1024 * 1024
 
 
-def _script_bytes(stream) -> bytes | None:
+def _script_bytes(stream, pdf=None) -> bytes | None:
     """The decoded bytes of a `/JS` stream, or None when they run past
     `MAX_SCRIPT_BYTES` or cannot be read.
 
     The size is measured layer by layer BEFORE the stream is decoded for real,
     because a decode is one native allocation of whatever the filters produce.
     A script under a filter whose output cannot be counted as it is produced
-    is unreadable rather than decoded unbounded."""
-    if decoded_within(stream, MAX_SCRIPT_BYTES) is not True:
+    is unreadable rather than decoded unbounded. With the owning `pdf`, the
+    stored size is bounded too, before the raw bytes are copied."""
+    if decoded_within(stream, MAX_SCRIPT_BYTES, pdf) is not True:
         return None
     try:
         decoded = bytes(stream.read_bytes())
@@ -56,10 +57,12 @@ def _script_bytes(stream) -> bytes | None:
     return decoded if len(decoded) <= MAX_SCRIPT_BYTES else None
 
 
-def decode_js(action) -> str | None:
+def decode_js(action, pdf=None) -> str | None:
     """The JavaScript text of a `/JavaScript` action, or None if it carries no
     `/JS`. `/JS` may be a PDF String (pikepdf decodes the text-string encoding
-    for us) or a Stream (raw bytes we decode by BOM, else PDFDocEncoding)."""
+    for us) or a Stream (raw bytes we decode by BOM, else PDFDocEncoding).
+    Pass the owning `pdf` so a `/JS` stream's stored size is bounded before
+    it is read."""
     js = action.get("/JS")
     if js is None:
         return None
@@ -67,7 +70,7 @@ def decode_js(action) -> str | None:
         # pikepdf applies the text-string rules (UTF-16 BOM detection).
         return str(js)
     if isinstance(js, pikepdf.Stream):
-        raw = _script_bytes(js)
+        raw = _script_bytes(js, pdf)
         if raw is None:
             # Present but unreadable: an empty script is one nothing runs and
             # every caller already reports as a script it does not run.
@@ -172,7 +175,7 @@ def _editable_scripts(pdf) -> list[dict]:
                     raise _IncompleteScripts
                 js = action.get("/JS")
                 if isinstance(js, pikepdf.Stream):
-                    body = _script_bytes(js)
+                    body = _script_bytes(js, pdf)
                     if body is None:
                         raise _IncompleteScripts
                     text = _strict_text(body)
@@ -240,7 +243,7 @@ def list_document_js(file: str, for_edit: bool = False) -> dict:
             for name, action in pikepdf.NameTree(tree).items():
                 if not isinstance(action, pikepdf.Dictionary):
                     continue
-                js = decode_js(action)
+                js = decode_js(action, pdf)
                 if js is not None:
                     scripts.append({"name": str(name), "js": js})
     scripts.sort(key=lambda s: s["name"])

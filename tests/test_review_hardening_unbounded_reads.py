@@ -409,3 +409,51 @@ def test_a_recovered_stream_within_the_ceiling_still_reads(tmp_dir):
     path = _lying_length_pdf(os.path.join(tmp_dir, "lying.pdf"), _XMP, 4096)
     with pikepdf.open(path) as pdf:
         assert pdf_save.pdfa_claim(pdf) == 2
+
+
+def _lying_script_pdf(path: str, script: bytes, filler: int) -> str:
+    """A document-level `/JS` stream whose stored data runs `filler` bytes
+    past a small Flate script while its /Length says 1."""
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    js = pdf.make_stream(b"")
+    js.write(zlib.compress(script) + b"\x00" * filler, filter=Name.FlateDecode)
+    action = pdf.make_indirect(Dictionary(S=Name.JavaScript, JS=js))
+    pdf.Root.Names = Dictionary(JavaScript=Dictionary(Names=Array([String("a"), action])))
+    pdf.save(path, compress_streams=False, stream_decode_level=pikepdf.StreamDecodeLevel.none,
+             object_stream_mode=pikepdf.ObjectStreamMode.disable)
+    raw = open(path, "rb").read()
+    declared = f"/Length {len(zlib.compress(script)) + filler}".encode()
+    assert raw.count(declared) == 1
+    with open(path, "wb") as handle:
+        handle.write(raw.replace(declared, b"/Length 1".ljust(len(declared)), 1))
+    return path
+
+
+def test_a_script_stream_past_the_stored_ceiling_is_unreadable_before_the_raw_read(tmp_dir, monkeypatch):
+    from engine.document_js import list_document_js
+
+    path = _lying_script_pdf(os.path.join(tmp_dir, "lying-js.pdf"), b"app.alert(1)", 8 << 20)
+    with pikepdf.open(path) as pdf:
+        action = pdf.Root.Names.JavaScript.Names[1]
+        reads = []
+        real = pikepdf.Object.read_raw_bytes
+        monkeypatch.setattr(pikepdf.Object, "read_raw_bytes",
+                            lambda self, *a: reads.append(1) or real(self, *a))
+        assert decode_js(action, pdf) == ""
+        assert reads == []
+        # Without the document the stored size is not known, and the whole
+        # raw stream is read to find the small script.
+        assert decode_js(action) == "app.alert(1)"
+        assert reads == [1]
+    monkeypatch.undo()
+    listed = list_document_js(path)
+    assert listed["scripts"] == [{"name": "a", "js": ""}]
+    assert list_document_js(path, for_edit=True)["complete"] is False
+
+
+def test_a_recovered_script_stream_within_the_ceiling_still_reads(tmp_dir):
+    from engine.document_js import list_document_js
+
+    path = _lying_script_pdf(os.path.join(tmp_dir, "lying-js.pdf"), b"app.alert(1)", 4096)
+    assert list_document_js(path)["scripts"] == [{"name": "a", "js": "app.alert(1)"}]

@@ -688,7 +688,7 @@ _TRIGGERS = {"/K": "K", "/V": "V", "/C": "C", "/F": "F"}
 _REPORTED_TRIGGERS = {**_TRIGGERS, "/Fo": "Fo", "/Bl": "Bl"}
 
 
-def _field_action_sources(field: _Field, triggers: dict | None = None) -> dict:
+def _field_action_sources(field: _Field, triggers: dict | None = None, pdf=None) -> dict:
     """{trigger: raw /JS text} for the field's `/AA`. An action whose `/S` is
     not `/JavaScript` carries no script and is not one."""
     aa = field.obj.get("/AA")
@@ -704,13 +704,13 @@ def _field_action_sources(field: _Field, triggers: dict | None = None) -> dict:
                 continue
         except Exception:
             continue
-        js = decode_js(action)
+        js = decode_js(action, pdf)
         if js is not None:
             out[trigger] = js
     return out
 
 
-def _field_scripts(field: _Field) -> tuple[dict, list[str]]:
+def _field_scripts(field: _Field, pdf=None) -> tuple[dict, list[str]]:
     """({trigger: recognized script}, [triggers this app does not run]).
 
     A script the recognizer does not accept keeps its `/JS` bytes untouched
@@ -718,7 +718,7 @@ def _field_scripts(field: _Field) -> tuple[dict, list[str]]:
     """
     scripts: dict = {}
     not_run: list[str] = []
-    for trigger, js in _field_action_sources(field).items():
+    for trigger, js in _field_action_sources(field, pdf=pdf).items():
         script = recognize(js)
         if script is None or afcalc.unrunnable(script):
             not_run.append(trigger)
@@ -833,10 +833,10 @@ def read_form_fields(file: str) -> dict:
             # against tests/fixtures/af-corpus.json. `scripts_not_run` is this
             # side's verdict, so a panel can report the refusal by name without
             # re-deriving it.
-            sources = _field_action_sources(field, _REPORTED_TRIGGERS)
+            sources = _field_action_sources(field, _REPORTED_TRIGGERS, pdf)
             if sources:
                 entry["actions"] = sources
-                _, not_run = _field_scripts(field)
+                _, not_run = _field_scripts(field, pdf)
                 if not_run:
                     entry["scripts_not_run"] = not_run
             if field.name in calculated:
@@ -2617,7 +2617,7 @@ def fill_form_fields(
         scripts_by_name: dict = {}
         scripts_not_run: list[str] = []
         for name, field in fields.items():
-            entry, not_run = _field_scripts(field)
+            entry, not_run = _field_scripts(field, pdf)
             if entry:
                 scripts_by_name[name] = entry
             if not_run:
