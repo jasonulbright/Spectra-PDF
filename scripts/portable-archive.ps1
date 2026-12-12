@@ -49,6 +49,50 @@ namespace SpectraPortable {
 '@
 }
 
+# A read-only window of `length` bytes from `offset` in another stream, so an
+# entry's stored data can be decoded straight from the file. The framework
+# reader is not used for the digest: newer .NET versions check the CRC
+# themselves and throw a message in the user's language, which would hide
+# the named problem this verifier reports.
+if (-not ('SpectraPortable.WindowStream' -as [type])) {
+    Add-Type -TypeDefinition @'
+namespace SpectraPortable {
+    public sealed class WindowStream : System.IO.Stream {
+        readonly System.IO.Stream inner;
+        long remaining;
+        public WindowStream(System.IO.Stream inner, long offset, long length) {
+            this.inner = inner;
+            inner.Position = offset;
+            remaining = length;
+        }
+        public override int Read(byte[] buffer, int offset, int count) {
+            if (remaining <= 0) { return 0; }
+            if (count > remaining) { count = (int)remaining; }
+            int read = inner.Read(buffer, offset, count);
+            remaining -= read;
+            return read;
+        }
+        public override bool CanRead { get { return true; } }
+        public override bool CanSeek { get { return false; } }
+        public override bool CanWrite { get { return false; } }
+        public override long Length { get { throw new System.NotSupportedException(); } }
+        public override long Position {
+            get { throw new System.NotSupportedException(); }
+            set { throw new System.NotSupportedException(); }
+        }
+        public override void Flush() { }
+        public override long Seek(long offset, System.IO.SeekOrigin origin) { throw new System.NotSupportedException(); }
+        public override void SetLength(long value) { throw new System.NotSupportedException(); }
+        public override void Write(byte[] buffer, int offset, int count) { throw new System.NotSupportedException(); }
+        protected override void Dispose(bool disposing) {
+            if (disposing) { inner.Dispose(); }
+            base.Dispose(disposing);
+        }
+    }
+}
+'@
+}
+
 $script:PortableSentinel32 = [uint32]::MaxValue
 $script:PortableSentinel16 = [uint16]::MaxValue
 
@@ -449,11 +493,16 @@ function Test-PortableArchive {
             if (-not $seen.Contains($name)) { continue }
             $zipEntry = $archive.GetEntry($name)
             if ($null -eq $zipEntry) { $problems.Add("entry unreadable through the framework reader: $name"); continue }
+            $entry = $declared[$name]
+            # An unsupported method is already reported above by name.
+            if ($entry.method -ne 0 -and $entry.method -ne 8) { continue }
             try {
-                $content = $zipEntry.Open()
+                $content = [SpectraPortable.WindowStream]::new([IO.File]::OpenRead($Path), $entry.dataOffset, $entry.compressedSize)
+                if ($entry.method -eq 8) {
+                    $content = [IO.Compression.DeflateStream]::new($content, [IO.Compression.CompressionMode]::Decompress)
+                }
                 try { $digest = Get-PortableStreamDigest $content } finally { $content.Dispose() }
                 if ($digest.sha256 -ine [string]$e.sha256) { $problems.Add("archive bytes differ from installer payload source: $name") }
-                $entry = $declared[$name]
                 if ($digest.crc32 -ne [long]$entry.crc) { $problems.Add("decoded bytes do not match the declared CRC-32: $name") }
                 if ($digest.length -ne $entry.uncompressedSize) { $problems.Add("decoded length does not match the declared size: $name") }
             } catch {
