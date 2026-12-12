@@ -121,7 +121,7 @@ def pdfa_claim(pdf):
             return ABSENT
         # Read only a packet whose decoded size is known to be bounded: this
         # runs on every save, and an XMP stream is a few kilobytes.
-        if decoded_within(meta, MAX_XMP_BYTES) is not True:
+        if decoded_within(meta, MAX_XMP_BYTES, pdf) is not True:
             return UNREADABLE
         raw = bytes(meta.read_bytes())
     except Exception:

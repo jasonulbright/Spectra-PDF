@@ -43,6 +43,7 @@ Editability taxonomy (every run is LISTED; refusal carries the reason):
 """
 
 import math
+import os
 import re
 import zlib
 from contextlib import contextmanager
@@ -426,7 +427,70 @@ _HEX_NAMES = frozenset({"/ASCIIHexDecode", "/AHx"})
 _A85_NAMES = frozenset({"/ASCII85Decode", "/A85"})
 
 
-def decoded_within(stream, limit: int) -> Optional[bool]:
+# Stored bytes allowed for each decoded byte under a filter chain. Hex text
+# takes two characters a byte and ASCII85 five for four, both with line
+# breaks; no Flate layer stores much more than it inflates to.
+RAW_BYTES_PER_DECODED = 3
+RAW_SLACK_BYTES = 1 << 16
+
+
+def stored_size_bound(pdf, stream, enough: Optional[int] = None) -> Optional[int]:
+    """The most bytes the raw read of `stream` can return, known without
+    reading it, or None when it cannot be told.
+
+    The stream's /Length alone is not enough: qpdf keeps a wrong /Length and
+    recovers the real one by scanning for `endstream`, but a recovered stream
+    never runs past the next object in the cross-reference table. So the read
+    is at most the larger of the stored /Length and the distance to the next
+    object (or the end of the file).
+
+    When the whole file and the stored /Length are both within `enough`,
+    that is the answer, without walking the table: a read from the file is
+    no larger than the file, and a stream held in memory has the /Length
+    qpdf wrote for it."""
+    try:
+        declared = int(stream.get("/Length"))
+    except (TypeError, ValueError):
+        declared = None
+    if declared is not None and declared < 0:
+        declared = None
+    try:
+        file_size = os.path.getsize(pdf.filename)
+    except (OSError, TypeError, ValueError):
+        file_size = None
+    if enough is not None and declared is not None and file_size is not None:
+        quick = max(declared, file_size)
+        if quick <= enough:
+            return quick
+    try:
+        objgen = stream.objgen
+        table = pdf.get_xref_table()
+    except Exception:
+        return None
+    entry = table.get(tuple(objgen)) if objgen and objgen[0] else None
+    if entry is None or entry.type != 1:
+        # Not read from the file: the data is in memory, where /Length is the
+        # size qpdf wrote.
+        return declared
+    start = entry.offset
+    following = [e.offset for e in table.values() if e.type == 1 and e.offset > start]
+    if following:
+        end = min(following)
+    elif file_size is not None:
+        end = file_size
+    else:
+        return None
+    return max(end - start, declared or 0)
+
+
+def _raw_ceiling(limit: int, filtered: bool) -> int:
+    """The most stored bytes a stream decoding to at most `limit` can hold."""
+    if not filtered:
+        return limit
+    return limit * RAW_BYTES_PER_DECODED + RAW_SLACK_BYTES
+
+
+def decoded_within(stream, limit: int, pdf=None) -> Optional[bool]:
     """Whether every layer of the stream's filter chain decodes within `limit`
     bytes, measured layer by layer without the library's decoder: True or
     False, or None when the chain holds a filter this cannot count (anything
@@ -453,6 +517,15 @@ def decoded_within(stream, limit: int) -> Optional[bool]:
             return None
         if any(n not in _FLATE_NAMES | _HEX_NAMES | _A85_NAMES for n in names):
             return None
+        if pdf is not None:
+            # The raw read is itself one allocation of the stored size, so
+            # that size is bounded before anything is copied.
+            ceiling = _raw_ceiling(limit, bool(names))
+            stored = stored_size_bound(pdf, stream, ceiling)
+            if stored is None:
+                return None
+            if stored > ceiling:
+                return False
         data = bytes(stream.read_raw_bytes())
         for index, name in enumerate(names):
             if name in _FLATE_NAMES and index == len(names) - 1:

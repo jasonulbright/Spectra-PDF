@@ -112,7 +112,7 @@ def _open_datasets(pdf: pikepdf.Pdf):
     try:
         # A packet whose decoded size cannot be bounded is reported as
         # unreadable rather than inflated into memory.
-        if decoded_within(stream, MAX_DATASETS_BYTES) is not True:
+        if decoded_within(stream, MAX_DATASETS_BYTES, pdf) is not True:
             return stream, None
         return stream, xfa_datasets.DatasetsPacket(stream.read_bytes())
     except Exception:
