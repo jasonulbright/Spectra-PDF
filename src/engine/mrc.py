@@ -226,7 +226,7 @@ def _lift_image(pdf, page, candidate: _Candidate) -> Image.Image | None:
         return None
     # The decode is one allocation of whatever the dictionary declares, so the
     # declared size is checked first; the rasterizer below is resolution-capped.
-    if image_too_large(xobj):
+    if image_too_large(xobj, resources):
         return None
     try:
         im = pikepdf.PdfImage(xobj).as_pil_image()

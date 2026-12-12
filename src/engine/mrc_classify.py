@@ -31,6 +31,14 @@ MAX_SCAN_PIXELS = 89_478_485
 _COMPONENTS = {
     "/DeviceGray": 1, "/CalGray": 1, "/DeviceRGB": 3, "/CalRGB": 3, "/Lab": 3, "/DeviceCMYK": 4,
 }
+# Names that are color space families themselves, not resource names.
+_FAMILY_NAMES = frozenset(_COMPONENTS) | {
+    "/Pattern", "/Indexed", "/Separation", "/DeviceN", "/NChannel", "/ICCBased",
+}
+# How many resource names one color space may pass through before it counts
+# as unresolved. A loop of names never resolves.
+MAX_COLORSPACE_HOPS = 8
+_UNRESOLVED = object()
 
 
 @dataclass
@@ -54,7 +62,25 @@ def page_box(page) -> tuple[float, float, float, float]:
     return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
 
 
-def _image_refusal(xobj, *, allow_bilevel: bool = False) -> str | None:
+def resolve_colorspace(cs, resources):
+    """The color space `cs` stands for, following a name that is not a
+    family through the drawing resources' /ColorSpace table, the way a viewer
+    does. `_UNRESOLVED` when a name leads nowhere or loops."""
+    for _ in range(MAX_COLORSPACE_HOPS + 1):
+        if not isinstance(cs, pikepdf.Name) or token_text(cs) in _FAMILY_NAMES:
+            return cs
+        try:
+            table = resources.get("/ColorSpace") if resources is not None else None
+            target = table.get(cs) if isinstance(table, pikepdf.Dictionary) else None
+        except Exception:
+            target = None
+        if target is None:
+            return _UNRESOLVED
+        cs = target
+    return _UNRESOLVED
+
+
+def _image_refusal(xobj, *, allow_bilevel: bool = False, resources=None) -> str | None:
     """Why this image XObject cannot be separated, or None."""
     if xobj.get("/SMask") is not None:
         return "the page image carries a soft mask"
@@ -68,7 +94,9 @@ def _image_refusal(xobj, *, allow_bilevel: bool = False) -> str | None:
     if image_mask or bpc < 8:
         if not (allow_bilevel and not image_mask and bpc == 1):
             return "the page image is already 1-bit"
-    cs = xobj.get("/ColorSpace")
+    cs = resolve_colorspace(xobj.get("/ColorSpace"), resources)
+    if cs is _UNRESOLVED:
+        return "the page image names a color space that is not defined"
     if cs is not None and isinstance(cs, pikepdf.Array) and len(cs) and token_text(cs[0]) == "/Indexed":
         return "the page image uses an indexed color space"
     if isinstance(cs, pikepdf.Array) and len(cs) and token_text(cs[0]) in ("/DeviceN", "/NChannel"):
@@ -79,11 +107,16 @@ def _image_refusal(xobj, *, allow_bilevel: bool = False) -> str | None:
     return None
 
 
-def image_components(cs) -> int | None:
+def image_components(cs, resources=None) -> int | None:
     """Samples per pixel of an image color space, or None when it cannot be
     told. DeviceN, NChannel and ICCBased count exactly, so an image with more
-    than four colorants is never measured as four. A family this does not
-    know is counted as four, the most a decodable image space has."""
+    than four colorants is never measured as four. A resource name is
+    followed to the space it stands for first; one that resolves to nothing
+    cannot be told. A family this does not know is counted as four, the most
+    a decodable image space has."""
+    cs = resolve_colorspace(cs, resources)
+    if cs is _UNRESOLVED:
+        return None
     if cs is None:
         return 1
     if isinstance(cs, pikepdf.Array):
@@ -111,7 +144,7 @@ def image_components(cs) -> int | None:
     return _COMPONENTS.get(token_text(cs), 4)
 
 
-def image_too_large(xobj) -> bool:
+def image_too_large(xobj, resources=None) -> bool:
     """Whether decoding this image XObject would exceed the scan budget.
 
     Judged from the dictionary alone, before any sample is decoded, because
@@ -125,10 +158,10 @@ def image_too_large(xobj) -> bool:
         return True
     if width <= 0 or height <= 0:
         return True
-    components = image_components(xobj.get("/ColorSpace"))
+    components = image_components(xobj.get("/ColorSpace"), resources)
     if components is None:
-        # A DeviceN or ICC space whose count cannot be read cannot be
-        # decoded either.
+        # A DeviceN or ICC space whose count cannot be read, or a name that
+        # resolves to nothing, cannot be decoded either.
         return True
     pixels = width * height
     sample_bytes = pixels * components * max(1, (bpc + 7) // 8)
@@ -174,10 +207,10 @@ def classify_page(
     xobj = _lookup_xobject(placement["name"], resources, None)
     if xobj is None:
         return None, "this page is not a scanned image"
-    refusal = _image_refusal(xobj, allow_bilevel=allow_bilevel)
+    refusal = _image_refusal(xobj, allow_bilevel=allow_bilevel, resources=resources)
     if refusal is not None:
         return None, refusal
-    if image_too_large(xobj):
+    if image_too_large(xobj, resources):
         return None, "the page image is too large to process"
     if has_other_visible_content(pdf, instructions, resources, None):
         return None, "this page draws more than a scanned image"
