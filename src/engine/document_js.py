@@ -70,31 +70,39 @@ def decode_js(action, pdf=None) -> str | None:
         # pikepdf applies the text-string rules (UTF-16 BOM detection).
         return str(js)
     if isinstance(js, pikepdf.Stream):
-        raw = _script_bytes(js, pdf)
-        if raw is None:
-            # Present but unreadable: an empty script is one nothing runs and
-            # every caller already reports as a script it does not run.
-            return ""
-        if raw.startswith(_BOM_BE):
-            return raw[2:].decode("utf-16-be", "replace")
-        if raw.startswith(_BOM_LE):
-            return raw[2:].decode("utf-16-le", "replace")
-        # No BOM. Try strict UTF-8 first: some third-party producers write /JS
-        # as UTF-8 without a BOM, and genuine PDFDocEncoding text carrying a
-        # non-ASCII byte essentially never ALSO decodes as valid multi-byte
-        # UTF-8, recovering that common interop case without mangling the
-        # specified encoding. Fall back to PDFDocEncoding, then a
-        # permissive Latin-1.
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError:
-            pass
-        try:
-            return raw.decode("pdfdoc")  # type: ignore[arg-type]
-        except (LookupError, UnicodeDecodeError):
-            return raw.decode("latin-1", "replace")
+        text = script_stream_text(js, pdf)
+        # Present but unreadable: an empty script is one nothing runs and
+        # every caller already reports as a script it does not run.
+        return "" if text is None else text
     # A Name or other atypical value — surface its text rather than dropping it.
     return token_text(js)
+
+
+def script_stream_text(stream, pdf=None) -> str | None:
+    """The text of a `/JS` stream, or None when it runs past
+    `MAX_SCRIPT_BYTES` or cannot be read. Pass the owning `pdf` so the stored
+    size is bounded before the raw read."""
+    raw = _script_bytes(stream, pdf)
+    if raw is None:
+        return None
+    if raw.startswith(_BOM_BE):
+        return raw[2:].decode("utf-16-be", "replace")
+    if raw.startswith(_BOM_LE):
+        return raw[2:].decode("utf-16-le", "replace")
+    # No BOM. Try strict UTF-8 first: some third-party producers write /JS
+    # as UTF-8 without a BOM, and genuine PDFDocEncoding text carrying a
+    # non-ASCII byte essentially never ALSO decodes as valid multi-byte
+    # UTF-8, recovering that common interop case without mangling the
+    # specified encoding. Fall back to PDFDocEncoding, then a
+    # permissive Latin-1.
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("pdfdoc")  # type: ignore[arg-type]
+    except (LookupError, UnicodeDecodeError):
+        return raw.decode("latin-1", "replace")
 
 
 class _IncompleteScripts(Exception):
