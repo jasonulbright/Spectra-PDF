@@ -525,6 +525,25 @@ def _checkbox_export(field: _Field) -> str | None:
     return None
 
 
+def _field_default_text(field: _Field) -> str | None:
+    """The field's ``/DV`` as text, when it is a text string. The properties
+    editor shows a default value as one line of text, and it rewrites the whole
+    value half on apply, so it must read back the default it would otherwise
+    clear. ``/DV`` is inheritable, so it is read through the field's own
+    resolution. An array or a name (a list box, a check box) has no text form
+    in that editor, so it is not reported."""
+    try:
+        value = field.attr("/DV")
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not isinstance(value, pikepdf.String):
+        return None
+    try:
+        return str(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _field_description(field: _Field) -> str:
     """The field's ``/TU``. Read off the field's OWN dictionary: `/TU` is not
     among the inheritable field attributes, so a parent's description does not
@@ -816,6 +835,10 @@ def read_form_fields(file: str) -> dict:
                     entry["export_value"] = _state_label(export)
             if ftype in ("radio", "dropdown", "optionlist"):
                 entry["options"] = options
+            if ftype in ("text", "dropdown", "optionlist"):
+                default_text = _field_default_text(field)
+                if default_text is not None:
+                    entry["default_value"] = default_text
             if ftype == "signature":
                 # The overlay badges a signed vs empty signature field.
                 entry["filled"] = field.attr("/V") is not None

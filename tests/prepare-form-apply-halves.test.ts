@@ -1,0 +1,74 @@
+import { describe, expect, it } from 'vitest';
+import {
+  actionsToDraft,
+  appliedActionHalves,
+  seedActionsDraft,
+} from '../src/renderer/components/FieldActionsControl';
+import { mapEngineField } from '../src/renderer/lib/forms';
+import type { AuthoredAction } from '../src/renderer/lib/field-actions';
+
+// A data-only edit in Prepare Form used to send the value half too, rebuilt
+// from what the recognizer read. That cleared /DV and every value script the
+// recognizer does not know. Each half now goes only when it has a pending
+// edit, and the value seed carries the field's own /DV.
+
+const uri: AuthoredAction = { trigger: 'U', kind: 'uri', uri: 'https://example.org/' } as AuthoredAction;
+
+describe('Prepare Form apply halves', () => {
+  it('a data-only edit does not send the value half', () => {
+    const halves = appliedActionHalves(false, undefined, [uri]);
+    expect(halves.actions).toBeNull();
+    expect(halves.data).toEqual([uri]);
+  });
+
+  it('a value-only edit does not send the data half', () => {
+    const draft = actionsToDraft({ validate: { min: 1 } });
+    const halves = appliedActionHalves(false, draft, undefined);
+    expect(halves.actions).toEqual({ validate: { min: 1 } });
+    expect(halves.data).toBeUndefined();
+  });
+
+  it('a button never sends a value half', () => {
+    const draft = actionsToDraft({ defaultValue: 'x' });
+    expect(appliedActionHalves(true, draft, [uri]).actions).toBeNull();
+  });
+});
+
+describe('Prepare Form value seed', () => {
+  it('carries the field /DV so a value apply keeps it', () => {
+    const draft = seedActionsDraft({ validate: { max: 9 } }, 'Smith');
+    expect(draft.defaultValue).toBe('Smith');
+    expect(draft.max).toBe('9');
+  });
+
+  it('seeds the /DV alone when the field has no recognized scripts', () => {
+    expect(seedActionsDraft({}, 'Smith').defaultValue).toBe('Smith');
+  });
+
+  it('is the empty draft with no scripts and no /DV', () => {
+    expect(seedActionsDraft({})).toEqual(actionsToDraft(null));
+  });
+});
+
+describe('engine field mapping', () => {
+  const base = {
+    name: 'Name',
+    type: 'text',
+    value: '',
+    read_only: false,
+    required: false,
+    widgets: [],
+  };
+
+  it('maps default_value to defaultValue', () => {
+    expect(mapEngineField({ ...base, default_value: 'Smith' })?.defaultValue).toBe('Smith');
+  });
+
+  it('keeps an empty /DV, which is a value', () => {
+    expect(mapEngineField({ ...base, default_value: '' })?.defaultValue).toBe('');
+  });
+
+  it('has no defaultValue when the engine reports none', () => {
+    expect(mapEngineField(base)).not.toHaveProperty('defaultValue');
+  });
+});

@@ -9,7 +9,9 @@ import {
   FieldActionsControl,
   FieldDataActionsControl,
   actionsToDraft,
+  appliedActionHalves,
   draftToActions,
+  seedActionsDraft,
   type FieldActionsDraft,
 } from '../components/FieldActionsControl';
 import {
@@ -344,7 +346,7 @@ export function PrepareFormPanel(): React.ReactElement {
       const pending = actionDrafts[field.name];
       if (pending) return pending;
       const read = actionsFromScripts(field.actions ?? {}, DATE_FORMATS, TIME_FORMATS);
-      return actionsToDraft(Object.keys(read).length > 0 ? read : null);
+      return seedActionsDraft(read, field.defaultValue);
     },
     [actionDrafts],
   );
@@ -377,15 +379,11 @@ export function PrepareFormPanel(): React.ReactElement {
         // one place every other edit takes it.
         const handlers = getCommandContext()?.app;
         if (!handlers) return;
-        // Each half is total over itself, so a half this field does not have
-        // an editor for is passed as null and left exactly as the document
-        // carries it — a button edit must not reach the value triggers.
-        const written = await handlers.setFieldActions(
-          path,
-          field.name,
-          field.type === 'button' ? null : draftToActions(draft ?? actionsOf(field)),
-          data ?? authoredActions(field.fieldActions ?? {}),
-        );
+        // Each half is total over itself, so a half with no pending edit (or
+        // no editor, as a button's value half) is not sent and stays exactly
+        // as the document carries it.
+        const halves = appliedActionHalves(field.type === 'button', draft, data);
+        const written = await handlers.setFieldActions(path, field.name, halves.actions, halves.data);
         setStatus(
           written
             ? tChrome('panel.prepareForm.propsApplied', { field: field.name })
@@ -397,7 +395,7 @@ export function PrepareFormPanel(): React.ReactElement {
         setApplyingActions(null);
       }
     },
-    [actionDrafts, dataDrafts, actionsOf, path],
+    [actionDrafts, dataDrafts, path],
   );
 
   const lockOf = useCallback(

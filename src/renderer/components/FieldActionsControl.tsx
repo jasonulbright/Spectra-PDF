@@ -208,6 +208,32 @@ export function actionsToDraft(actions: FieldActions | null): FieldActionsDraft 
   };
 }
 
+/** The draft the properties editor opens with for a field that has no
+ * pending edit: the value scripts the recognizer read back, plus the field's
+ * own `/DV`. The recognizer reads scripts only, and the value half is total
+ * on apply, so a default left out of the seed is a default the apply clears. */
+export function seedActionsDraft(read: FieldActions, defaultValue?: string): FieldActionsDraft {
+  const seeded: FieldActions = defaultValue !== undefined ? { ...read, defaultValue } : read;
+  return actionsToDraft(Object.keys(seeded).length > 0 ? seeded : null);
+}
+
+/** The two halves one apply sends. A half with no pending edit is sent as
+ * null (value) or undefined (data), so the door leaves the document's own
+ * triggers alone: a data-only edit must not rewrite the value scripts (and
+ * lose the ones the editor does not recognize, or the `/DV`), and a
+ * value-only edit must not rewrite the data actions. A button has no value
+ * half at all. */
+export function appliedActionHalves(
+  isButton: boolean,
+  valueDraft: FieldActionsDraft | undefined,
+  dataDraft: AuthoredAction[] | undefined,
+): { actions: FieldActions | null; data: AuthoredAction[] | undefined } {
+  return {
+    actions: isButton || !valueDraft ? null : draftToActions(valueDraft),
+    data: dataDraft,
+  };
+}
+
 function labelled(text: string, body: React.ReactNode): React.ReactElement {
   return (
     <div className="flex items-center gap-2 min-w-0">
