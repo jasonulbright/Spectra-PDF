@@ -22,9 +22,9 @@ esac
 # CPython patch after python.org does, so the Linux runtime may trail
 # .python-version by patch releases of the SAME minor. The `python-linux` arm
 # of scripts/check-toolchains.py fails once a newer build of that minor exists.
-PBS_RELEASE="20261124"
-PBS_PINNED_VERSION="3.15.2"
-PBS_SHA256="d94bcba1ca1c63f591fa63109c3eeaacc76ee6796844ac7bdf2ae10715646f05"
+PBS_RELEASE="20261211"
+PBS_PINNED_VERSION="3.15.3"
+PBS_SHA256="9df18f1211e53504f276e17c4f5a4d833ab1a7d18dc33ca61d26cdfeb8d1ded1"
 pin_minor="${PBS_PINNED_VERSION%.*}"
 pin_patch="${PBS_PINNED_VERSION##*.}"
 [ "${PYTHON_VERSION%.*}" = "$pin_minor" ] && [ "$pin_patch" -le "${PYTHON_VERSION##*.}" ] ||
@@ -66,7 +66,7 @@ fi
 # build does: its licenses/ directory and PYTHON.json (which names each
 # linked library and its licence) ship in the runtime as licenses/.
 PBS_FULL_NAME="cpython-$PBS_PINNED_VERSION+$PBS_RELEASE-x86_64-unknown-linux-gnu-pgo+lto-full.tar.zst"
-PBS_FULL_SHA256="7ede0d77fbbf8fcffa746dbb5fbdf4442f42bccb944473023a4fe2ba49763f3b"
+PBS_FULL_SHA256="f253dfafb43860af50fdbeb6ae7148e918304ae2bc4d5134e8b6217e91df622a"
 PBS_FULL_URL="https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_RELEASE/$(printf %s "$PBS_FULL_NAME" | sed 's/+/%2B/g')"
 notices_version() {
   "$PY" -B -S -c "import json, sys; print(json.load(open(sys.argv[1]))['python_version'])" "$DEST/licenses/PYTHON.json" 2>/dev/null || true

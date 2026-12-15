@@ -32,6 +32,7 @@
     "mocha": {
       "glob": "^14.0.6"
     },
-    "fast-xml-parser": "^5.12.1"
+    "fast-xml-parser": "^5.12.1",
+    "css-what": "^8.1.0"
   }
 }
