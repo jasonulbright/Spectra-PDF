@@ -457,3 +457,163 @@ def test_a_recovered_script_stream_within_the_ceiling_still_reads(tmp_dir):
 
     path = _lying_script_pdf(os.path.join(tmp_dir, "lying-js.pdf"), b"app.alert(1)", 4096)
     assert list_document_js(path)["scripts"] == [{"name": "a", "js": "app.alert(1)"}]
+
+
+# ── the stored size counts only live objects ────────────────────────────────
+
+
+_CALC = 'AFSimple_Calculate("SUM", new Array("Item1"));'
+_FORMAT = 'AFNumber_Format(0, 0, 0, 0, "", true);'
+
+
+def _updated_script_pdf(path: str, scripts: dict, dead: int = 3 << 20, lie=None) -> str:
+    """A form whose field `Total` carries one unfiltered /JS stream per
+    trigger in `scripts`. In the file, each script stream is followed by a
+    `dead` byte stream that an incremental update then replaces, so the
+    space after each script belongs to no live object. With `lie`, every
+    script stream declares that /Length instead of its own."""
+    objs: dict = {}
+    order: list = []
+
+    def put(num, body):
+        objs[num] = body
+        order.append(num)
+
+    put(1, b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] /CO [5 0 R]"
+           b" /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv << /Type /Font /Subtype /Type1"
+           b" /BaseFont /Helvetica >> >> >> >> /Names << /JavaScript << /Names [(a) 6 0 R] >> >> >>")
+    put(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    put(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R 5 0 R] >>")
+    put(4, b"<< /FT /Tx /T (Item1) /Type /Annot /Subtype /Widget /Rect [50 700 250 720]"
+           b" /P 3 0 R /DA (/Helv 0 Tf 0 g) >>")
+    aa = b" ".join(b"/%s %d 0 R" % (t.encode(), 6 + i) for i, t in enumerate(scripts))
+    put(5, b"<< /FT /Tx /T (Total) /Type /Annot /Subtype /Widget /Rect [50 560 250 580]"
+           b" /P 3 0 R /DA (/Helv 0 Tf 0 g) /AA << " + aa + b" >> >>")
+    first = 6 + len(scripts)
+    for i in range(len(scripts)):
+        put(6 + i, b"<< /S /JavaScript /JS %d 0 R >>" % (first + 2 * i))
+    dead_objects = []
+    for i, js in enumerate(scripts.values()):
+        data = js.encode()
+        length = len(data) if lie is None else lie
+        put(first + 2 * i, b"<< /Length %d >>\nstream\n" % length + data + b"\nendstream")
+        put(first + 2 * i + 1, b"<< /Length %d >>\nstream\n" % dead + b"\x00" * dead + b"\nendstream")
+        dead_objects.append(first + 2 * i + 1)
+    # Keep the dead objects reachable, so the update replaces live objects.
+    objs[1] = objs[1][:-2] + b" /Junk [" + b" ".join(b"%d 0 R" % n for n in dead_objects) + b"] >>"
+    out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    offsets = {}
+    for num in order:
+        offsets[num] = len(out)
+        out += b"%d 0 obj\n" % num + objs[num] + b"\nendobj\n"
+    size = max(order) + 1
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % size
+    for num in range(1, size):
+        out += b"%010d 00000 n \n" % offsets[num]
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (size, xref)
+    replaced = {}
+    for num in dead_objects:
+        replaced[num] = len(out)
+        out += b"%d 0 obj\n<< /Length 1 >>\nstream\nx\nendstream\nendobj\n" % num
+    xref2 = len(out)
+    out += b"xref\n0 1\n0000000000 65535 f \n"
+    for num in dead_objects:
+        out += b"%d 1\n%010d 00000 n \n" % (num, replaced[num])
+    out += (b"trailer\n<< /Size %d /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n"
+            % (size, xref, xref2))
+    with open(path, "wb") as handle:
+        handle.write(bytes(out))
+    return path
+
+
+def test_space_an_update_replaced_does_not_count_as_stored_data(tmp_dir):
+    from engine.pdf_fonts import stored_size_bound
+
+    path = _updated_script_pdf(os.path.join(tmp_dir, "updated.pdf"), {"C": _CALC})
+    with pikepdf.open(path) as pdf:
+        js = pdf.Root.AcroForm.Fields[1].AA.C.JS
+        assert stored_size_bound(pdf, js) == len(_CALC)
+
+
+def test_scripts_before_replaced_space_read_in_every_form_path(tmp_dir):
+    from engine.document_js import list_document_js
+    from engine.form_authoring import _existing_calculations
+    from engine.forms import fill_form_fields, read_form_fields
+
+    path = _updated_script_pdf(os.path.join(tmp_dir, "updated.pdf"), {"C": _CALC, "F": _FORMAT})
+    total = next(f for f in read_form_fields(path)["fields"] if f["name"] == "Total")
+    assert total["actions"] == {"C": _CALC, "F": _FORMAT}
+    assert "scripts_not_run" not in total
+    with pikepdf.open(path) as pdf:
+        assert _existing_calculations(pdf) == (["Total"], {"Total": ["Item1"]})
+    listed = list_document_js(path, for_edit=True)
+    assert listed["scripts"][0]["js"] == _CALC
+    assert listed["complete"] is True
+    out = os.path.join(tmp_dir, "filled.pdf")
+    result = fill_form_fields(path, out, {"Item1": "10"})
+    assert "Total" in result["calculated"]
+    filled = {f["name"]: f["value"] for f in read_form_fields(out)["fields"]}
+    assert filled["Total"] == "10"
+
+
+def test_a_false_length_with_endstream_after_the_data_still_reads(tmp_dir):
+    from engine.form_authoring import _existing_calculations
+    from engine.forms import read_form_fields
+
+    path = _updated_script_pdf(os.path.join(tmp_dir, "lie.pdf"), {"C": _CALC}, lie=1)
+    total = next(f for f in read_form_fields(path)["fields"] if f["name"] == "Total")
+    assert total["actions"]["C"].strip() == _CALC
+    assert "scripts_not_run" not in total
+    with pikepdf.open(path) as pdf:
+        assert _existing_calculations(pdf) == (["Total"], {"Total": ["Item1"]})
+
+
+def test_a_stream_keyword_inside_a_dictionary_string_is_not_the_data_start():
+    from engine.pdf_fonts import _stream_data_start
+
+    header = b"7 0 obj\n<< /Note (a >>stream\n b) /Length 3 >>\nstream\nabc\nendstream"
+    start = _stream_data_start(header, (7, 0))
+    assert header[start:start + 3] == b"abc"
+    assert _stream_data_start(header, (8, 0)) is None
+
+
+# ── the accessibility check reads a script stream bounded ───────────────────
+
+
+def test_the_accessibility_script_inventory_does_not_inflate_a_bomb(tmp_dir, monkeypatch):
+    from engine.accessibility import _script_sites
+
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    js = pdf.make_stream(b"")
+    js.write(_deflate(64 * 1024 * 1024), filter=Name.FlateDecode)
+    pdf.Root.OpenAction = pdf.make_indirect(Dictionary(S=Name.JavaScript, JS=js))
+    path = os.path.join(tmp_dir, "open-bomb.pdf")
+    pdf.save(path)
+    with pikepdf.open(path) as doc:
+        reads = []
+        real = pikepdf.Object.read_bytes
+        monkeypatch.setattr(pikepdf.Object, "read_bytes",
+                            lambda self, *a, **k: reads.append(1) or real(self, *a, **k))
+        sites, unread = _script_sites(doc, [])
+    assert reads == []
+    assert all(site.get("body", "") == "" for site in sites)
+    assert {"reason": "a script stream is too large or does not decode"} in unread
+
+
+# ── the redaction scan bounds the stored size with the document ─────────────
+
+
+def test_the_redaction_text_read_refuses_a_lying_stream_before_the_raw_read(tmp_dir, monkeypatch):
+    from engine.redact_document import _stream_text
+
+    path = _lying_script_pdf(os.path.join(tmp_dir, "lying-js.pdf"), b"app.alert(1)", 64 << 20)
+    with pikepdf.open(path) as pdf:
+        js = pdf.Root.Names.JavaScript.Names[1].JS
+        reads = []
+        real = pikepdf.Object.read_raw_bytes
+        monkeypatch.setattr(pikepdf.Object, "read_raw_bytes",
+                            lambda self, *a: reads.append(1) or real(self, *a))
+        assert _stream_text(js, pdf) is None
+        assert reads == []
