@@ -706,7 +706,7 @@ def strip_document_derivatives(pdf) -> None:
     metadata = pdf.Root.get("/Metadata")
     if isinstance(metadata, pikepdf.Stream):
         try:
-            body, _too_large = bounded_read(metadata, MAX_METADATA_BYTES)
+            body, _too_large = bounded_read(metadata, MAX_METADATA_BYTES, pdf)
             if body is None:
                 raise ValueError
             stripped = _without_thumbnails(body)
@@ -1028,10 +1028,11 @@ def _as_text(value) -> str | None:
     return None
 
 
-def _stream_text(stream) -> tuple[str, str] | None:
-    """(text, encoding) of a text stream, or None when unreadable."""
+def _stream_text(stream, pdf=None) -> tuple[str, str] | None:
+    """(text, encoding) of a text stream, or None when unreadable. With the
+    owning `pdf`, the stored size is bounded before the raw read."""
     try:
-        body, too_large = bounded_read(stream, MAX_TEXT_STREAM_BYTES)
+        body, too_large = bounded_read(stream, MAX_TEXT_STREAM_BYTES, pdf)
     except Exception:
         return None
     if body is None or too_large:
@@ -1064,8 +1065,11 @@ def _snippet(text: str) -> str:
 class _Pass:
     """One read or one scrub over the file: every location calls `visit`."""
 
-    def __init__(self, matcher: Matcher, kinds=None, fix: bool = False):
+    def __init__(self, matcher: Matcher, kinds=None, fix: bool = False, pdf=None):
         self.matcher = matcher
+        # The document the pass reads, so a stream's stored size is bounded
+        # before its raw read.
+        self.pdf = pdf
         self.kinds = set(KINDS if kinds is None else kinds)
         self.fix = fix
         self.found: list[dict] = []
@@ -1099,7 +1103,7 @@ class _Pass:
         except (TypeError, ValueError):
             return False
         if isinstance(value, pikepdf.Stream):
-            decoded = _stream_text(value)
+            decoded = _stream_text(value, self.pdf)
             if decoded is None:
                 self.unreadable(kind, where)
                 return False
@@ -1317,7 +1321,7 @@ def _xmp(pass_: _Pass, pdf) -> None:
     if not isinstance(metadata, pikepdf.Stream):
         return
     try:
-        body, too_large = bounded_read(metadata, MAX_METADATA_BYTES)
+        body, too_large = bounded_read(metadata, MAX_METADATA_BYTES, pdf)
         if body is None or too_large:
             pass_.unreadable("metadata", "XMP")
             return
@@ -1519,7 +1523,7 @@ def _script_hits(pass_: _Pass, action) -> str | None:
     except (TypeError, ValueError):
         return None
     if isinstance(code, pikepdf.Stream):
-        decoded = _stream_text(code)
+        decoded = _stream_text(code, pass_.pdf)
         if decoded is None:
             pass_.unreadable("javascript", "action")
         text = decoded[0] if decoded else None
@@ -1746,7 +1750,7 @@ def find_residue(pdf, terms) -> dict:
     if not matcher:
         return {"residue": [], "residue_truncated": False, "residue_counts": {},
                 "residue_report_only": {}, "residue_unread": []}
-    pass_ = _Pass(matcher)
+    pass_ = _Pass(matcher, pdf=pdf)
     _run(pass_, pdf)
     counts = {k: n for k, n in pass_.counts.items() if k not in REPORT_ONLY_KINDS}
     report_only = {k: n for k, n in pass_.counts.items() if k in REPORT_ONLY_KINDS}
@@ -1766,7 +1770,7 @@ def scrub_residue(pdf, terms, kinds=None, font_dir: str = "") -> dict:
     matcher = Matcher(terms)
     if not matcher:
         return {"residue_removed": 0, "renamed_destinations": 0}
-    pass_ = _Pass(matcher, kinds, fix=True)
+    pass_ = _Pass(matcher, kinds, fix=True, pdf=pdf)
     _run(pass_, pdf, font_dir)
     return {"residue_removed": pass_.changed, "renamed_destinations": pass_.renamed_destinations}
 
