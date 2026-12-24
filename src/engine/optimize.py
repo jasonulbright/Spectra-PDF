@@ -5,7 +5,7 @@ from pathlib import Path
 import pikepdf
 from engine.credentials import open_pdf
 
-from engine.inplace import is_same_file, staged_write
+from engine.inplace import staged_write
 from engine.pdf_save import save_pdf
 
 
@@ -57,16 +57,14 @@ def optimize(
         # pikepdf cannot save over its own open input (engine/inplace.py), and
         # the Compress panel's second step optimizes the file the first step
         # just wrote. The destination cannot be replaced while the Pdf still
-        # holds it open.
-        if is_same_file(file, output):
-            with staged_write(output_path) as staged:
-                save_pdf(pdf, staged, linearize=linearize, object_stream_mode=stream_mode)
-                pdf.close()
-        else:
-            save_pdf(pdf, output_path, linearize=linearize, object_stream_mode=stream_mode)
-
-    if strip_metadata:
-        _rebrand_xmptk(output_path)
+        # holds it open. Every output is staged so the rebrand below patches
+        # the staged file: rewriting the destination after the swap would
+        # leave a half-written file there if that second write failed.
+        with staged_write(output_path) as staged:
+            save_pdf(pdf, staged, linearize=linearize, object_stream_mode=stream_mode)
+            pdf.close()
+            if strip_metadata:
+                _rebrand_xmptk(staged)
 
     return {
         "output": str(output_path),

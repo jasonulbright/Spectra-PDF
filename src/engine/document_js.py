@@ -22,6 +22,7 @@ import pikepdf
 from engine.credentials import open_pdf
 from engine.inplace import is_same_file, staged_write
 from engine.incremental import signature_outcome, signature_policy_of_pdf
+from engine.pdf_fonts import decoded_within
 from engine.pdf_save import save_pdf
 from engine.pdf_tree import token_text
 
@@ -31,11 +32,37 @@ from engine.pdf_tree import token_text
 _BOM_BE = b"\xfe\xff"
 _BOM_LE = b"\xff\xfe"
 
+# The most decoded bytes one `/JS` stream may hold before it is treated as
+# present but unreadable. The script editor's own limit is 2,000,000 bytes of
+# UTF-16 for every script together, so no script it could save is refused here;
+# a few hundred kilobytes of Flate data that inflates to gigabytes is.
+MAX_SCRIPT_BYTES = 2 * 1024 * 1024
 
-def decode_js(action) -> str | None:
+
+def _script_bytes(stream, pdf=None) -> bytes | None:
+    """The decoded bytes of a `/JS` stream, or None when they run past
+    `MAX_SCRIPT_BYTES` or cannot be read.
+
+    The size is measured layer by layer BEFORE the stream is decoded for real,
+    because a decode is one native allocation of whatever the filters produce.
+    A script under a filter whose output cannot be counted as it is produced
+    is unreadable rather than decoded unbounded. With the owning `pdf`, the
+    stored size is bounded too, before the raw bytes are copied."""
+    if decoded_within(stream, MAX_SCRIPT_BYTES, pdf) is not True:
+        return None
+    try:
+        decoded = bytes(stream.read_bytes())
+    except Exception:
+        return None
+    return decoded if len(decoded) <= MAX_SCRIPT_BYTES else None
+
+
+def decode_js(action, pdf=None) -> str | None:
     """The JavaScript text of a `/JavaScript` action, or None if it carries no
     `/JS`. `/JS` may be a PDF String (pikepdf decodes the text-string encoding
-    for us) or a Stream (raw bytes we decode by BOM, else PDFDocEncoding)."""
+    for us) or a Stream (raw bytes we decode by BOM, else PDFDocEncoding).
+    Pass the owning `pdf` so a `/JS` stream's stored size is bounded before
+    it is read."""
     js = action.get("/JS")
     if js is None:
         return None
@@ -43,27 +70,39 @@ def decode_js(action) -> str | None:
         # pikepdf applies the text-string rules (UTF-16 BOM detection).
         return str(js)
     if isinstance(js, pikepdf.Stream):
-        raw = bytes(js.read_bytes())
-        if raw.startswith(_BOM_BE):
-            return raw[2:].decode("utf-16-be", "replace")
-        if raw.startswith(_BOM_LE):
-            return raw[2:].decode("utf-16-le", "replace")
-        # No BOM. Try strict UTF-8 first: some third-party producers write /JS
-        # as UTF-8 without a BOM, and genuine PDFDocEncoding text carrying a
-        # non-ASCII byte essentially never ALSO decodes as valid multi-byte
-        # UTF-8, recovering that common interop case without mangling the
-        # specified encoding. Fall back to PDFDocEncoding, then a
-        # permissive Latin-1.
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError:
-            pass
-        try:
-            return raw.decode("pdfdoc")  # type: ignore[arg-type]
-        except (LookupError, UnicodeDecodeError):
-            return raw.decode("latin-1", "replace")
+        text = script_stream_text(js, pdf)
+        # Present but unreadable: an empty script is one nothing runs and
+        # every caller already reports as a script it does not run.
+        return "" if text is None else text
     # A Name or other atypical value — surface its text rather than dropping it.
     return token_text(js)
+
+
+def script_stream_text(stream, pdf=None) -> str | None:
+    """The text of a `/JS` stream, or None when it runs past
+    `MAX_SCRIPT_BYTES` or cannot be read. Pass the owning `pdf` so the stored
+    size is bounded before the raw read."""
+    raw = _script_bytes(stream, pdf)
+    if raw is None:
+        return None
+    if raw.startswith(_BOM_BE):
+        return raw[2:].decode("utf-16-be", "replace")
+    if raw.startswith(_BOM_LE):
+        return raw[2:].decode("utf-16-le", "replace")
+    # No BOM. Try strict UTF-8 first: some third-party producers write /JS
+    # as UTF-8 without a BOM, and genuine PDFDocEncoding text carrying a
+    # non-ASCII byte essentially never ALSO decodes as valid multi-byte
+    # UTF-8, recovering that common interop case without mangling the
+    # specified encoding. Fall back to PDFDocEncoding, then a
+    # permissive Latin-1.
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("pdfdoc")  # type: ignore[arg-type]
+    except (LookupError, UnicodeDecodeError):
+        return raw.decode("latin-1", "replace")
 
 
 class _IncompleteScripts(Exception):
@@ -144,7 +183,10 @@ def _editable_scripts(pdf) -> list[dict]:
                     raise _IncompleteScripts
                 js = action.get("/JS")
                 if isinstance(js, pikepdf.Stream):
-                    text = _strict_text(bytes(js.read_bytes()))
+                    body = _script_bytes(js, pdf)
+                    if body is None:
+                        raise _IncompleteScripts
+                    text = _strict_text(body)
                 elif isinstance(js, pikepdf.String):
                     data = bytes(js)
                     if data.startswith((_BOM_BE, _BOM_LE, b"\xef\xbb\xbf")):
@@ -209,7 +251,7 @@ def list_document_js(file: str, for_edit: bool = False) -> dict:
             for name, action in pikepdf.NameTree(tree).items():
                 if not isinstance(action, pikepdf.Dictionary):
                     continue
-                js = decode_js(action)
+                js = decode_js(action, pdf)
                 if js is not None:
                     scripts.append({"name": str(name), "js": js})
     scripts.sort(key=lambda s: s["name"])

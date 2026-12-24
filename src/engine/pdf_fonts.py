@@ -42,7 +42,9 @@ Editability taxonomy (every run is LISTED; refusal carries the reason):
     fallback lifts coverage refusals for the editable ones.
 """
 
+import bisect
 import math
+import os
 import re
 import zlib
 from contextlib import contextmanager
@@ -421,13 +423,318 @@ class EmbeddedCMap:
         return 0
 
 
-def bounded_read(stream, limit: int) -> tuple[Optional[bytes], bool]:
+_FLATE_NAMES = frozenset({"/FlateDecode", "/Fl"})
+_HEX_NAMES = frozenset({"/ASCIIHexDecode", "/AHx"})
+_A85_NAMES = frozenset({"/ASCII85Decode", "/A85"})
+
+
+# Stored bytes allowed for each decoded byte under a filter chain. Hex text
+# takes two characters a byte and ASCII85 five for four, both with line
+# breaks; no Flate layer stores much more than it inflates to.
+RAW_BYTES_PER_DECODED = 3
+RAW_SLACK_BYTES = 1 << 16
+
+
+# How much of the file after an object's offset is read to find the start of
+# its stream data, and the size of each read while looking for `endstream`.
+STREAM_HEADER_WINDOW = 1 << 20
+_SCAN_CHUNK = 1 << 20
+_HEADER_FIRST_READ = 4096
+_LIVE_OBJECTS_ATTR = "_spectra_live_objects"
+_PDF_WHITESPACE = b"\x00\t\n\x0c\r "
+_OBJ_HEADER = re.compile(rb"[\x00\t\n\x0c\r ]*(\d+)[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+obj")
+
+
+def _stream_data_start(header: bytes, objgen) -> Optional[int]:
+    """Where the stream data starts in `header`, the bytes read from the
+    object's offset, or None when it cannot be told.
+
+    The object must start with its own number, generation and `obj`, then a
+    dictionary. Strings, hex strings and comments in the dictionary are skipped
+    the way a PDF reader skips them, so a `stream` keyword inside a string is
+    not taken for the real one. After the dictionary comes `stream` and one
+    end of line, as the reader requires."""
+    found = _OBJ_HEADER.match(header)
+    if found is None or (int(found.group(1)), int(found.group(2))) != tuple(objgen):
+        return None
+    pos = found.end()
+    size = len(header)
+    while pos < size and header[pos] in _PDF_WHITESPACE:
+        pos += 1
+    if header[pos:pos + 2] != b"<<":
+        return None
+    depth = 0
+    while pos < size:
+        ch = header[pos]
+        if header[pos:pos + 2] == b"<<":
+            depth += 1
+            pos += 2
+        elif header[pos:pos + 2] == b">>":
+            depth -= 1
+            pos += 2
+            if depth == 0:
+                break
+        elif ch == 0x28:  # "(": a literal string, with nesting and escapes
+            nest = 1
+            pos += 1
+            while pos < size and nest:
+                c = header[pos]
+                if c == 0x5C:  # backslash
+                    pos += 2
+                    continue
+                if c == 0x28:
+                    nest += 1
+                elif c == 0x29:
+                    nest -= 1
+                pos += 1
+            if nest:
+                return None
+        elif ch == 0x3C:  # "<": a hex string
+            close = header.find(b">", pos + 1)
+            if close < 0:
+                return None
+            pos = close + 1
+        elif ch == 0x25:  # "%": a comment to the end of the line
+            while pos < size and header[pos] not in b"\r\n":
+                pos += 1
+        else:
+            pos += 1
+    if depth != 0:
+        return None
+    while pos < size and header[pos] in _PDF_WHITESPACE:
+        pos += 1
+    if header[pos:pos + 6] != b"stream":
+        return None
+    pos += 6
+    if header[pos:pos + 2] == b"\r\n":
+        return pos + 2
+    if header[pos:pos + 1] == b"\n":
+        return pos + 1
+    return None
+
+
+def _endstream_follows(handle, at: int) -> bool:
+    """Whether `endstream` comes at `at`, after at most an end of line and
+    other white space."""
+    handle.seek(at)
+    tail = handle.read(64)
+    index = 0
+    while index < len(tail) and tail[index] in _PDF_WHITESPACE:
+        index += 1
+    return tail[index:index + 9] == b"endstream"
+
+
+def _first_endstream(handle, start: int, stop: int) -> Optional[int]:
+    """The offset of the first `endstream` in the file in [start, stop), read
+    in chunks so the region is never held whole."""
+    marker = b"endstream"
+    pos = start
+    carry = b""
+    while pos < stop:
+        handle.seek(pos)
+        chunk = handle.read(min(_SCAN_CHUNK, stop - pos))
+        if not chunk:
+            return None
+        window = carry + chunk
+        found = window.find(marker)
+        if found >= 0:
+            return pos - len(carry) + found
+        carry = window[-(len(marker) - 1):]
+        pos += len(chunk)
+    return None
+
+
+def _live_objects(pdf) -> tuple[dict, list[int]]:
+    """The cross-reference table of the file `pdf` was read from, and the
+    sorted file offsets of its live objects. Both describe the file, which does
+    not change while the document is open, so they are built once and kept on
+    the document: a form with many script streams asks once per stream."""
+    kept = getattr(pdf, _LIVE_OBJECTS_ATTR, None)
+    if kept is not None:
+        return kept
+    table = dict(pdf.get_xref_table())
+    offsets = sorted(e.offset for e in table.values() if e.type == 1)
+    kept = (table, offsets)
+    try:
+        setattr(pdf, _LIVE_OBJECTS_ATTR, kept)
+    except Exception:
+        pass
+    return kept
+
+
+def stored_size_bound(pdf, stream, enough: Optional[int] = None) -> Optional[int]:
+    """The most bytes the raw read of `stream` can return, known without
+    reading it, or None when it cannot be told.
+
+    qpdf reads /Length bytes when `endstream` follows them. Otherwise it
+    recovers the length by looking for the first `endstream` after the data
+    start, and drops a recovered stream that runs past the start of another
+    object in the cross-reference table.
+
+    So the bound comes from the file itself: the stream data start is found
+    from the object's offset. When `endstream` follows /Length bytes, the
+    answer is /Length. Otherwise it is the distance to the first `endstream`,
+    and the distance to the next object (or the end of the file) when none
+    comes before it. Objects that an incremental update replaced are not in
+    the table, so the space they hold is never counted when /Length is true.
+
+    When the whole file and the stored /Length are both within `enough`,
+    that is the answer, without walking the table: a read from the file is
+    no larger than the file, and a stream held in memory has the /Length
+    qpdf wrote for it."""
+    try:
+        declared = int(stream.get("/Length"))
+    except (TypeError, ValueError):
+        declared = None
+    if declared is not None and declared < 0:
+        declared = None
+    try:
+        file_size = os.path.getsize(pdf.filename)
+    except (OSError, TypeError, ValueError):
+        file_size = None
+    if enough is not None and declared is not None and file_size is not None:
+        quick = max(declared, file_size)
+        if quick <= enough:
+            return quick
+    try:
+        objgen = stream.objgen
+        table, offsets = _live_objects(pdf)
+    except Exception:
+        return None
+    entry = table.get(tuple(objgen)) if objgen and objgen[0] else None
+    if entry is None or entry.type != 1:
+        # Not read from the file: the data is in memory, where /Length is the
+        # size qpdf wrote.
+        return declared
+    start = entry.offset
+    after = bisect.bisect_right(offsets, start)
+    if after < len(offsets):
+        end = offsets[after]
+    elif file_size is not None:
+        end = file_size
+    else:
+        return None
+    gap = max(end - start, 0)
+    fallback = max(gap, declared or 0)
+    try:
+        with open(pdf.filename, "rb") as handle:
+            window = min(gap, STREAM_HEADER_WINDOW)
+            handle.seek(start)
+            header = handle.read(min(window, _HEADER_FIRST_READ))
+            offset = _stream_data_start(header, objgen)
+            if offset is None and window > len(header):
+                # A dictionary longer than the first read: take the whole window.
+                handle.seek(start)
+                header = handle.read(window)
+                offset = _stream_data_start(header, objgen)
+            if offset is None:
+                return fallback
+            data_start = start + offset
+            if declared is not None and _endstream_follows(handle, data_start + declared):
+                return declared
+            stop = end
+            if enough is not None:
+                # Only whether the read passes `enough` matters past here.
+                stop = min(stop, data_start + enough + 1)
+            marker = _first_endstream(handle, data_start, stop)
+    except (OSError, TypeError, ValueError):
+        return fallback
+    if marker is None:
+        return fallback
+    return max(marker - data_start, 0)
+
+
+def _raw_ceiling(limit: int, filtered: bool) -> int:
+    """The most stored bytes a stream decoding to at most `limit` can hold."""
+    if not filtered:
+        return limit
+    return limit * RAW_BYTES_PER_DECODED + RAW_SLACK_BYTES
+
+
+def decoded_within(stream, limit: int, pdf=None) -> Optional[bool]:
+    """Whether every layer of the stream's filter chain decodes within `limit`
+    bytes, measured layer by layer without the library's decoder: True or
+    False, or None when the chain holds a filter this cannot count (anything
+    but Flate and the two ASCII encodings) or does not decode.
+
+    Each layer's input is the previous layer's bounded output, so a chain of
+    several Flate layers is bounded as a whole rather than at its first layer.
+    Predictor parameters never enlarge their input, so they do not change the
+    answer."""
+    import base64
+    import binascii
+
+    try:
+        declared = stream.get("/Filter")
+        if declared is None:
+            names = []
+        elif isinstance(declared, pikepdf.Name):
+            names = [str(declared)]
+        elif isinstance(declared, pikepdf.Array) and all(
+            isinstance(entry, pikepdf.Name) for entry in declared
+        ):
+            names = [str(entry) for entry in declared]
+        else:
+            return None
+        if any(n not in _FLATE_NAMES | _HEX_NAMES | _A85_NAMES for n in names):
+            return None
+        if pdf is not None:
+            # The raw read is itself one allocation of the stored size, so
+            # that size is bounded before anything is copied.
+            ceiling = _raw_ceiling(limit, bool(names))
+            stored = stored_size_bound(pdf, stream, ceiling)
+            if stored is None:
+                return None
+            if stored > ceiling:
+                return False
+        data = bytes(stream.read_raw_bytes())
+        for index, name in enumerate(names):
+            if name in _FLATE_NAMES and index == len(names) - 1:
+                # The last layer is only counted, never held: the caller's own
+                # read is what keeps the bytes.
+                decoder = zlib.decompressobj()
+                total = 0
+                pending = data
+                while pending:
+                    total += len(decoder.decompress(pending, 1 << 20))
+                    if total > limit:
+                        return False
+                    pending = decoder.unconsumed_tail
+                return True
+            if name in _FLATE_NAMES:
+                decoder = zlib.decompressobj()
+                out = bytearray(decoder.decompress(data, limit + 1))
+                while decoder.unconsumed_tail and len(out) <= limit:
+                    out += decoder.decompress(decoder.unconsumed_tail, limit + 1 - len(out))
+                data = bytes(out)
+            elif name in _HEX_NAMES:
+                body = bytes(ch for ch in data.split(b">")[0] if not chr(ch).isspace())
+                data = binascii.unhexlify(body + b"0" if len(body) % 2 else body)
+            else:
+                data = base64.a85decode(data.strip(), adobe=True, ignorechars=b" \t\r\n\f\v")
+            if len(data) > limit:
+                return False
+        return len(data) <= limit
+    except Exception:
+        return None
+
+
+def bounded_read(stream, limit: int, pdf=None) -> tuple[Optional[bytes], bool]:
     """`(decoded bytes, False)`, `(None, True)` past `limit`, or `(None, False)`
     when the stream cannot be decoded. A leading Flate layer is counted while
-    it inflates, so a small stream that expands without bound is never held."""
+    it inflates, so a small stream that expands without bound is never held;
+    a chain of Flate and ASCII layers is counted through every layer. Pass
+    the owning `pdf` so the stored size is bounded before the raw read."""
+    measured = decoded_within(stream, limit, pdf)
+    if measured is False:
+        return None, True
     names = stream.get("/Filter")
     first = names[0] if isinstance(names, pikepdf.Array) and len(names) else names
-    if isinstance(first, pikepdf.Name) and bytes(first) in (b"/FlateDecode", b"/Fl"):
+    if (
+        measured is None
+        and isinstance(first, pikepdf.Name)
+        and bytes(first) in (b"/FlateDecode", b"/Fl")
+    ):
         decoder = zlib.decompressobj()
         pending = bytes(stream.read_raw_bytes())
         total = 0

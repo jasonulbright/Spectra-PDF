@@ -208,6 +208,61 @@ export function actionsToDraft(actions: FieldActions | null): FieldActionsDraft 
   };
 }
 
+/** The draft the properties editor opens with for a field that has no
+ * pending edit: the value scripts the recognizer read back, plus the field's
+ * own `/DV`. The recognizer reads scripts only, and the value half is total
+ * on apply, so a default left out of the seed is a default the apply clears. */
+export function seedActionsDraft(read: FieldActions, defaultValue?: string): FieldActionsDraft {
+  const seeded: FieldActions = defaultValue !== undefined ? { ...read, defaultValue } : read;
+  return actionsToDraft(Object.keys(seeded).length > 0 ? seeded : null);
+}
+
+/** The members of the value half, in the order the door names them. */
+export const VALUE_MEMBERS = ['format', 'validate', 'calculate', 'defaultValue'] as const;
+export type ValueMember = (typeof VALUE_MEMBERS)[number];
+
+/** The members of the value half that `draft` changes from what the document
+ * carries (`seed`, the draft the editor opened with). */
+export function changedValueMembers(
+  seed: FieldActionsDraft,
+  draft: FieldActionsDraft,
+): ValueMember[] {
+  const before = draftToActions(seed);
+  const after = draftToActions(draft);
+  return VALUE_MEMBERS.filter(
+    (member) => JSON.stringify(before[member] ?? null) !== JSON.stringify(after[member] ?? null),
+  );
+}
+
+/** The two halves one apply sends. A half with no pending edit is sent as
+ * null (value) or undefined (data), so the door leaves the document's own
+ * triggers alone: a data-only edit must not rewrite the value scripts (and
+ * lose the ones the editor does not recognize, or the `/DV`), and a
+ * value-only edit must not rewrite the data actions. A button has no value
+ * half at all.
+ *
+ * Within the value half only the members the user changed are sent
+ * (`members`). The editor shows only the scripts it recognizes, so a member
+ * the user did not touch can hold a script the editor never showed: an edit
+ * to a range must not delete a format script written elsewhere. */
+export function appliedActionHalves(
+  isButton: boolean,
+  valueDraft: FieldActionsDraft | undefined,
+  dataDraft: AuthoredAction[] | undefined,
+  seed: FieldActionsDraft = EMPTY_ACTIONS,
+): {
+  actions: FieldActions | null;
+  members: ValueMember[];
+  data: AuthoredAction[] | undefined;
+} {
+  const members = isButton || !valueDraft ? [] : changedValueMembers(seed, valueDraft);
+  return {
+    actions: members.length > 0 && valueDraft ? draftToActions(valueDraft) : null,
+    members,
+    data: dataDraft,
+  };
+}
+
 function labelled(text: string, body: React.ReactNode): React.ReactElement {
   return (
     <div className="flex items-center gap-2 min-w-0">

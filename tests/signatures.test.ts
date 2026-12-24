@@ -12,6 +12,7 @@ import {
   MODIFICATION_LEVEL_LABEL,
   modificationLevelLabel,
   policyVerdict,
+  policyLineKey,
   POLICY_VERDICT_LABEL,
   signatureKind,
   signedEditDecision,
@@ -344,5 +345,20 @@ describe('the anchor-restriction wording', () => {
       expect(text).toContain('{{cutoff}}');
       expect(text).toContain('{{issued}}');
     }
+  });
+});
+
+describe('policyLineKey', () => {
+  it('names a violation under an approval signature on an uncertified document', () => {
+    expect(policyLineKey(sig({ policy_judged: true, policy_ok: false }), false)).toBe('panel.sig.policyViolatedApproval');
+  });
+  it('shows nothing for a pass or an unjudged verdict without a certification', () => {
+    expect(policyLineKey(sig({ policy_judged: true, policy_ok: true }), false)).toBeNull();
+    expect(policyLineKey(sig({ policy_judged: false, policy_ok: null }), false)).toBeNull();
+  });
+  it('keeps the certification wording on a certified document', () => {
+    expect(policyLineKey(sig({ policy_judged: true, policy_ok: false }), true)).toBe('panel.sig.policyViolated');
+    expect(policyLineKey(sig({ policy_judged: false, policy_ok: null }), true)).toBe('panel.sig.policyUnjudged');
+    expect(policyLineKey(sig({ policy_judged: true, policy_ok: true }), true)).toBeNull();
   });
 });

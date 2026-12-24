@@ -486,8 +486,10 @@ PAIR_ENTRIES = [{"name": name, "sha256": _sha256(data)} for name, data in PAIR]
 
 
 def test_verifier_checks_header_agreement_and_decoded_bytes(shell, tmp_path):
-    """The framework reader returns bytes without checking CRC or sizes, and
-    reads only the central directory: every declaration is checked here."""
+    """The verifier decodes each entry's stored data from the file itself, so
+    a CRC or size that disagrees is reported by name whether or not the
+    framework reader would also stop on it (newer .NET checks the CRC and
+    throws in the user's language): every declaration is checked here."""
     outdir = tmp_path / "out"
     outdir.mkdir()
     first_data = PAIR[0][1]

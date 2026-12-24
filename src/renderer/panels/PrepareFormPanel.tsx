@@ -9,7 +9,9 @@ import {
   FieldActionsControl,
   FieldDataActionsControl,
   actionsToDraft,
+  appliedActionHalves,
   draftToActions,
+  seedActionsDraft,
   type FieldActionsDraft,
 } from '../components/FieldActionsControl';
 import {
@@ -99,6 +101,14 @@ function parsePages(text: string): number[] {
     if (Number.isInteger(single) && single > 0) out.add(single);
   }
   return [...out].sort((a, b) => a - b);
+}
+
+/** `record` without `key`; the same object when the key is not there. */
+function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const rest = { ...record };
+  delete rest[key];
+  return rest;
 }
 
 export function PrepareFormPanel(): React.ReactElement {
@@ -344,7 +354,7 @@ export function PrepareFormPanel(): React.ReactElement {
       const pending = actionDrafts[field.name];
       if (pending) return pending;
       const read = actionsFromScripts(field.actions ?? {}, DATE_FORMATS, TIME_FORMATS);
-      return actionsToDraft(Object.keys(read).length > 0 ? read : null);
+      return seedActionsDraft(read, field.defaultValue);
     },
     [actionDrafts],
   );
@@ -377,15 +387,28 @@ export function PrepareFormPanel(): React.ReactElement {
         // one place every other edit takes it.
         const handlers = getCommandContext()?.app;
         if (!handlers) return;
-        // Each half is total over itself, so a half this field does not have
-        // an editor for is passed as null and left exactly as the document
-        // carries it — a button edit must not reach the value triggers.
+        // Each half is total over itself, so a half with no pending edit (or
+        // no editor, as a button's value half) is not sent and stays exactly
+        // as the document carries it.
+        const seed = seedActionsDraft(
+          actionsFromScripts(field.actions ?? {}, DATE_FORMATS, TIME_FORMATS),
+          field.defaultValue,
+        );
+        const halves = appliedActionHalves(field.type === 'button', draft, data, seed);
         const written = await handlers.setFieldActions(
           path,
           field.name,
-          field.type === 'button' ? null : draftToActions(draft ?? actionsOf(field)),
-          data ?? authoredActions(field.fieldActions ?? {}),
+          halves.actions,
+          halves.data,
+          halves.members,
         );
+        if (written) {
+          // The document now carries the edit. A draft kept past this point
+          // would be sent again with a later apply, over whatever the document
+          // became in between.
+          setActionDrafts((prev) => withoutKey(prev, field.name));
+          setDataDrafts((prev) => withoutKey(prev, field.name));
+        }
         setStatus(
           written
             ? tChrome('panel.prepareForm.propsApplied', { field: field.name })
@@ -397,7 +420,7 @@ export function PrepareFormPanel(): React.ReactElement {
         setApplyingActions(null);
       }
     },
-    [actionDrafts, dataDrafts, actionsOf, path],
+    [actionDrafts, dataDrafts, path],
   );
 
   const lockOf = useCallback(

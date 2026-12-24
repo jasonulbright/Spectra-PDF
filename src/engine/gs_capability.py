@@ -329,6 +329,27 @@ def discover() -> list[str]:
     return found
 
 
+#: The detail of a configured path refused for its name.
+NOT_GHOSTSCRIPT_NAME = "this program name is not a Ghostscript name"
+
+
+def names_ghostscript(path: str) -> bool:
+    """Whether the file name in `path` is one a Ghostscript program has.
+
+    `gs`, `gsc`, `gswin64c`, `gswin32c` and the like, `gs-10.05`, or a name
+    with "ghostscript" in it, with or without `.exe`. Either slash separates
+    folders, whatever the platform. The Rust host applies the same rule.
+    """
+    name = re.split(r"[\\/]", path.strip())[-1].lower()
+    stem = name[:-4] if name.endswith(".exe") else name
+    return (
+        stem in ("gs", "gsc")
+        or stem.startswith("gswin")
+        or stem.startswith("gs-")
+        or "ghostscript" in stem
+    )
+
+
 def resolve(path: str | Path | None = None) -> GsCapability:
     """The capability answer for `path`, or for what discovery turns up.
 
@@ -342,6 +363,10 @@ def resolve(path: str | Path | None = None) -> GsCapability:
     """
     text = str(path or "").strip()
     if text:
+        if not names_ghostscript(text):
+            # The path arrives with the request. Probing runs it, so a program
+            # whose name is not Ghostscript's is never started.
+            return GsCapability(False, text, "", NOT_EXECUTABLE, NOT_GHOSTSCRIPT_NAME)
         if _looks_like_a_path(text):
             return probe(text)
         # A bare name is still explicit. It resolves through PATH before

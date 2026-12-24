@@ -2182,6 +2182,10 @@ pub fn python_env() -> Vec<(String, String)> {
     python_env_with(bytecode_cache_dir().as_deref())
 }
 
+/// Interpreter variables the engine never inherits. See [`python_env_with`].
+const INHERITED_PYTHON_VARS: [&str; 5] =
+    ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHONBREAKPOINT"];
+
 /// [`python_env`] with the bytecode cache directory stated, for the one
 /// caller that resolves it and for tests.
 pub fn python_env_with(bytecode_cache: Option<&Path>) -> Vec<(String, String)> {
@@ -2200,6 +2204,12 @@ pub fn python_env_with(bytecode_cache: Option<&Path>) -> Vec<(String, String)> {
         None => env.push(("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string())),
     }
     env.push(("OPENBLAS_NUM_THREADS".to_string(), "1".to_string()));
+    // Each is cancelled with an empty value, which the interpreter reads as
+    // unset: inherited from the user's environment, they would load code
+    // from another folder or another Python into the engine.
+    for name in INHERITED_PYTHON_VARS {
+        env.push((name.to_string(), String::new()));
+    }
     env.push((
         crate::portable::ICC_ASSENT_ENV.to_string(),
         crate::portable::assent_env_value(crate::portable::icc_assent()).to_string(),
@@ -3184,6 +3194,14 @@ mod start_tests {
         let tzpath = image_tzpath(scratch.path()).unwrap();
         assert!(tzpath.starts_with(&format!("{}:", SYSTEM_TZPATH.join(":"))));
         assert!(tzpath.ends_with(&*zones.to_string_lossy()));
+    }
+
+    #[test]
+    fn the_engine_child_never_inherits_a_python_path_or_home() {
+        let env = python_env();
+        for name in ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHONBREAKPOINT"] {
+            assert!(env.iter().any(|(k, v)| k == name && v.is_empty()), "{name}");
+        }
     }
 
     #[test]

@@ -185,12 +185,14 @@ export interface AppCommandHandlers {
    * code — omitting it leaves every trigger alone, passing one (empty
    * included) takes over all of them. Structural, so the signed decision is
    * taken where every other edit takes it; returns false when the warning was
-   * declined. */
+   * declined. `members` narrows the value half to the named members: a member
+   * left out of it is not rewritten and not removed. */
   setFieldActions(
     path: string,
     field: string,
     actions: import('../lib/form-candidates').FieldActions | null,
     data?: import('../lib/field-actions').AuthoredAction[],
+    members?: readonly (keyof import('../lib/form-candidates').FieldActions)[],
   ): Promise<boolean>;
   /** Author link regions on a file.
    *
@@ -230,6 +232,11 @@ export interface AppCommandHandlers {
     paths: readonly string[],
     delta: import('../lib/page-edit-gate').PageDelta,
   ): Promise<boolean>;
+  /** A two-choice confirmation in the app's one dialog queue, for a panel
+   * that must have a yes before it acts. `affirmLabel` names the action in
+   * place of a generic Continue. Resolves true only on that button; Cancel,
+   * Escape and closing the dialog resolve false. */
+  confirmAction(title: string, message: string, affirmLabel: string): Promise<boolean>;
 }
 
 /** What `formCandidates.publish` placed. `stale`: the document stopped being
