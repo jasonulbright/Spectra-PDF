@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026.1223.177
+
+**Limits on the memory a damaged or hostile PDF can use**
+
+### Security
+- Limit the memory that oversized scripts, images and form data in a PDF can use.
+- Ask before a portfolio file opens in another app, and refuse risky file types.
+
+### Fixed
+- Keep field scripts and default values when Prepare Form changes another setting.
+- Make the active tool lock label readable with the default Windows accent color.
+
 ## 2026.1205.176
 
 **Automatic updates prepare in the background**
