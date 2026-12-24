@@ -185,12 +185,14 @@ export interface AppCommandHandlers {
    * code — omitting it leaves every trigger alone, passing one (empty
    * included) takes over all of them. Structural, so the signed decision is
    * taken where every other edit takes it; returns false when the warning was
-   * declined. */
+   * declined. `members` narrows the value half to the named members: a member
+   * left out of it is not rewritten and not removed. */
   setFieldActions(
     path: string,
     field: string,
     actions: import('../lib/form-candidates').FieldActions | null,
     data?: import('../lib/field-actions').AuthoredAction[],
+    members?: readonly (keyof import('../lib/form-candidates').FieldActions)[],
   ): Promise<boolean>;
   /** Author link regions on a file.
    *

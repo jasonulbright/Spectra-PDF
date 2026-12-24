@@ -42,6 +42,7 @@ Editability taxonomy (every run is LISTED; refusal carries the reason):
     fallback lifts coverage refusals for the editable ones.
 """
 
+import bisect
 import math
 import os
 import re
@@ -438,6 +439,8 @@ RAW_SLACK_BYTES = 1 << 16
 # its stream data, and the size of each read while looking for `endstream`.
 STREAM_HEADER_WINDOW = 1 << 20
 _SCAN_CHUNK = 1 << 20
+_HEADER_FIRST_READ = 4096
+_LIVE_OBJECTS_ATTR = "_spectra_live_objects"
 _PDF_WHITESPACE = b"\x00\t\n\x0c\r "
 _OBJ_HEADER = re.compile(rb"[\x00\t\n\x0c\r ]*(\d+)[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+obj")
 
@@ -541,6 +544,24 @@ def _first_endstream(handle, start: int, stop: int) -> Optional[int]:
     return None
 
 
+def _live_objects(pdf) -> tuple[dict, list[int]]:
+    """The cross-reference table of the file `pdf` was read from, and the
+    sorted file offsets of its live objects. Both describe the file, which does
+    not change while the document is open, so they are built once and kept on
+    the document: a form with many script streams asks once per stream."""
+    kept = getattr(pdf, _LIVE_OBJECTS_ATTR, None)
+    if kept is not None:
+        return kept
+    table = dict(pdf.get_xref_table())
+    offsets = sorted(e.offset for e in table.values() if e.type == 1)
+    kept = (table, offsets)
+    try:
+        setattr(pdf, _LIVE_OBJECTS_ATTR, kept)
+    except Exception:
+        pass
+    return kept
+
+
 def stored_size_bound(pdf, stream, enough: Optional[int] = None) -> Optional[int]:
     """The most bytes the raw read of `stream` can return, known without
     reading it, or None when it cannot be told.
@@ -577,7 +598,7 @@ def stored_size_bound(pdf, stream, enough: Optional[int] = None) -> Optional[int
             return quick
     try:
         objgen = stream.objgen
-        table = pdf.get_xref_table()
+        table, offsets = _live_objects(pdf)
     except Exception:
         return None
     entry = table.get(tuple(objgen)) if objgen and objgen[0] else None
@@ -586,9 +607,9 @@ def stored_size_bound(pdf, stream, enough: Optional[int] = None) -> Optional[int
         # size qpdf wrote.
         return declared
     start = entry.offset
-    following = [e.offset for e in table.values() if e.type == 1 and e.offset > start]
-    if following:
-        end = min(following)
+    after = bisect.bisect_right(offsets, start)
+    if after < len(offsets):
+        end = offsets[after]
     elif file_size is not None:
         end = file_size
     else:
@@ -597,9 +618,15 @@ def stored_size_bound(pdf, stream, enough: Optional[int] = None) -> Optional[int
     fallback = max(gap, declared or 0)
     try:
         with open(pdf.filename, "rb") as handle:
+            window = min(gap, STREAM_HEADER_WINDOW)
             handle.seek(start)
-            header = handle.read(min(gap, STREAM_HEADER_WINDOW))
+            header = handle.read(min(window, _HEADER_FIRST_READ))
             offset = _stream_data_start(header, objgen)
+            if offset is None and window > len(header):
+                # A dictionary longer than the first read: take the whole window.
+                handle.seek(start)
+                header = handle.read(window)
+                offset = _stream_data_start(header, objgen)
             if offset is None:
                 return fallback
             data_start = start + offset

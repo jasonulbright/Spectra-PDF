@@ -78,6 +78,12 @@ describe('attachmentSaveName', () => {
     expect(attachmentSaveName('..\u200B/x.txt')).toBe('x.txt');
   });
 
+  it('keeps the joiners that spell Persian and Indic words', () => {
+    const persian = '\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.pdf';
+    expect(attachmentSaveName(persian)).toBe(persian);
+    expect(attachmentSaveName('\u0915\u094d\u200d\u0937.pdf')).toBe('\u0915\u094d\u200d\u0937.pdf');
+  });
+
   it('falls back when nothing usable is left', () => {
     expect(attachmentSaveName('')).toBe('attachment');
     expect(attachmentSaveName('   ')).toBe('attachment');

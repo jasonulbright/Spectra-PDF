@@ -72,3 +72,44 @@ describe('engine field mapping', () => {
     expect(mapEngineField(base)).not.toHaveProperty('defaultValue');
   });
 });
+
+describe('Prepare Form value members', () => {
+  // The editor shows only the scripts it recognizes. A member the user did
+  // not change can hold a script the editor never showed, so it is not sent.
+  it('an edit to the range sends only the validate member', () => {
+    const seed = seedActionsDraft({}, undefined);
+    const draft = { ...seed, min: '1' };
+    const halves = appliedActionHalves(false, draft, undefined, seed);
+    expect(halves.members).toEqual(['validate']);
+    expect(halves.actions).toEqual({ validate: { min: 1 } });
+  });
+
+  it('an edit to the default value leaves the scripts alone', () => {
+    const seed = seedActionsDraft({ validate: { max: 9 } }, 'Smith');
+    const draft = { ...seed, defaultValue: 'Jones' };
+    expect(appliedActionHalves(false, draft, undefined, seed).members).toEqual(['defaultValue']);
+  });
+
+  it('a cleared default value is a change', () => {
+    const seed = seedActionsDraft({}, 'Smith');
+    const draft = { ...seed, defaultValue: '' };
+    const halves = appliedActionHalves(false, draft, undefined, seed);
+    expect(halves.members).toEqual(['defaultValue']);
+    expect(halves.actions).toEqual({});
+  });
+
+  it('a draft equal to the document sends no value half', () => {
+    const seed = seedActionsDraft({ validate: { min: 2 } }, 'x');
+    const halves = appliedActionHalves(false, { ...seed }, undefined, seed);
+    expect(halves.members).toEqual([]);
+    expect(halves.actions).toBeNull();
+  });
+
+  it('with no seed every changed member counts from an empty field', () => {
+    const draft = actionsToDraft({ validate: { min: 1 }, defaultValue: 'x' });
+    expect(appliedActionHalves(false, draft, undefined).members).toEqual([
+      'validate',
+      'defaultValue',
+    ]);
+  });
+});

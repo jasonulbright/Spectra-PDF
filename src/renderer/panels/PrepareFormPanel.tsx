@@ -103,6 +103,14 @@ function parsePages(text: string): number[] {
   return [...out].sort((a, b) => a - b);
 }
 
+/** `record` without `key`; the same object when the key is not there. */
+function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const rest = { ...record };
+  delete rest[key];
+  return rest;
+}
+
 export function PrepareFormPanel(): React.ReactElement {
   useTranslation();
   const { activeFile, openNewFiles } = useActiveFile();
@@ -382,8 +390,25 @@ export function PrepareFormPanel(): React.ReactElement {
         // Each half is total over itself, so a half with no pending edit (or
         // no editor, as a button's value half) is not sent and stays exactly
         // as the document carries it.
-        const halves = appliedActionHalves(field.type === 'button', draft, data);
-        const written = await handlers.setFieldActions(path, field.name, halves.actions, halves.data);
+        const seed = seedActionsDraft(
+          actionsFromScripts(field.actions ?? {}, DATE_FORMATS, TIME_FORMATS),
+          field.defaultValue,
+        );
+        const halves = appliedActionHalves(field.type === 'button', draft, data, seed);
+        const written = await handlers.setFieldActions(
+          path,
+          field.name,
+          halves.actions,
+          halves.data,
+          halves.members,
+        );
+        if (written) {
+          // The document now carries the edit. A draft kept past this point
+          // would be sent again with a later apply, over whatever the document
+          // became in between.
+          setActionDrafts((prev) => withoutKey(prev, field.name));
+          setDataDrafts((prev) => withoutKey(prev, field.name));
+        }
         setStatus(
           written
             ? tChrome('panel.prepareForm.propsApplied', { field: field.name })

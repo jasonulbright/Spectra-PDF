@@ -38,8 +38,10 @@ export function suffixedOutputName(
 
 // Controls, invisible format characters (the bidirectional overrides and
 // isolates among them, which can make `exe.txt` draw as `txt.exe`) and line
-// or paragraph separators.
-const HIDDEN_CHARACTERS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+// or paragraph separators. The zero-width non-joiner and joiner (U+200C,
+// U+200D) stay: Persian and the Indic scripts spell words with them, and they
+// reorder nothing.
+const HIDDEN_CHARACTERS = /(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
 /**
  * The name a save dialog opens on for a file that came out of a PDF — an

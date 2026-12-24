@@ -2638,9 +2638,13 @@ function AppContent(): React.ReactElement {
       field: string,
       actions: FieldActions | null,
       data?: AuthoredAction[],
+      members?: readonly (keyof FieldActions)[],
     ): Promise<boolean> => {
       const f = state.files.get(path);
       if (!f) throw new Error(tChrome('refusal.file.noLongerOpen'));
+      // `members` narrows the value half to the members the caller changed.
+      // Without it the whole value half is addressed.
+      const has = (member: keyof FieldActions) => !members || members.includes(member);
       // The door is total over what it is ASKED about and inert about the
       // rest. `clear` names the members this call addresses, because the wire
       // cannot distinguish an omitted member from "leave it": passing
@@ -2651,13 +2655,18 @@ function AppContent(): React.ReactElement {
         field,
         allow_signed: true,
         clear: [
-          ...(actions ? ['format', 'validate', 'calculate', 'default_value'] : []),
+          ...(actions && has('format') ? ['format'] : []),
+          ...(actions && has('validate') ? ['validate'] : []),
+          ...(actions && has('calculate') ? ['calculate'] : []),
+          ...(actions && has('defaultValue') ? ['default_value'] : []),
           ...(data ? ['actions'] : []),
         ],
-        ...(actions?.format ? { format: toEngineFormat(actions.format) } : {}),
-        ...(actions?.validate ? { validate: actions.validate } : {}),
-        ...(actions?.calculate ? { calculate: actions.calculate } : {}),
-        ...(actions?.defaultValue !== undefined ? { default_value: actions.defaultValue } : {}),
+        ...(actions?.format && has('format') ? { format: toEngineFormat(actions.format) } : {}),
+        ...(actions?.validate && has('validate') ? { validate: actions.validate } : {}),
+        ...(actions?.calculate && has('calculate') ? { calculate: actions.calculate } : {}),
+        ...(actions?.defaultValue !== undefined && has('defaultValue')
+          ? { default_value: actions.defaultValue }
+          : {}),
         ...(data ? { actions: data.map(toEngineAction) } : {}),
       });
       return r !== EDIT_DECLINED;
@@ -3864,8 +3873,8 @@ function AppContent(): React.ReactElement {
       askRedactionResidue: (result) => h.current.askRedactionResidue(result),
       sanitizeDocument: (path, request) => h.current.sanitizeDocument(path, request),
       setFieldLock: (path, field, lock) => h.current.setFieldLock(path, field, lock),
-      setFieldActions: (path, field, actions, data) =>
-        h.current.setFieldActions(path, field, actions, data),
+      setFieldActions: (path, field, actions, data, members) =>
+        h.current.setFieldActions(path, field, actions, data, members),
       addLinks: (path, links) => h.current.addLinks(path, links),
       retargetLink: (path, page, index, target) =>
         h.current.retargetLink(path, page, index, target),

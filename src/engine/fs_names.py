@@ -26,6 +26,11 @@ _RESERVED_STEMS = frozenset(
 # `invoiceexe.pdf` in a file manager.
 _INVISIBLE_CATEGORIES = frozenset({"Cc", "Cf"})
 
+# The zero-width non-joiner and joiner are format characters too, but Persian
+# and the Indic scripts spell words with them: they shape the letters beside
+# them and reorder nothing, so they stay.
+_SHAPING_CHARS = frozenset({"\u200c", "\u200d"})
+
 # Leaves room under the 255-byte component limit for an extension and a
 # de-duplication suffix.
 MAX_NAME_LEN = 120
@@ -42,7 +47,9 @@ def safe_file_name(raw: str, fallback: str = "untitled") -> str:
     cleaned = "".join(
         "_" if (ch in ILLEGAL_NAME_CHARS or ord(ch) < 0x20) else ch
         for ch in (raw or "")
-        if ord(ch) < 0x20 or unicodedata.category(ch) not in _INVISIBLE_CATEGORIES
+        if ord(ch) < 0x20
+        or ch in _SHAPING_CHARS
+        or unicodedata.category(ch) not in _INVISIBLE_CATEGORIES
     ).strip()
     while cleaned.endswith("."):
         cleaned = cleaned[:-1].rstrip()

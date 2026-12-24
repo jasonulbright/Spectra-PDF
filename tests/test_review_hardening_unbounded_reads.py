@@ -617,3 +617,60 @@ def test_the_redaction_text_read_refuses_a_lying_stream_before_the_raw_read(tmp_
                             lambda self, *a: reads.append(1) or real(self, *a))
         assert _stream_text(js, pdf) is None
         assert reads == []
+
+
+def test_many_script_streams_in_a_large_file_walk_the_table_once(tmp_dir, monkeypatch):
+    # A file past the quick-path ceiling: every script stream takes the full
+    # bound. The live-object table is built once per document, not per stream.
+    import engine.pdf_fonts as pdf_fonts
+    from engine.forms import read_form_fields
+
+    count = 200
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    fields = []
+    for index in range(count):
+        script = pdf.make_stream(b"event.value = %d;" % index)
+        fields.append(pdf.make_indirect(Dictionary(
+            Type=Name.Annot, Subtype=Name.Widget, FT=Name.Tx, T=String(f"f{index}"),
+            Rect=Array([0, 0, 10, 10]), P=pdf.pages[0].obj,
+            AA=Dictionary(K=Dictionary(S=Name.JavaScript, JS=script)),
+        )))
+    pdf.pages[0].obj.Annots = Array(fields)
+    pdf.Root.AcroForm = Dictionary(Fields=Array(fields))
+    pdf.Root.Pad = pdf.make_stream(b"\0" * (3 << 20))
+    path = os.path.join(tmp_dir, "many-scripts.pdf")
+    pdf.save(path, compress_streams=False, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+
+    walks = []
+    real = pdf_fonts._live_objects
+
+    def counted(document):
+        if getattr(document, pdf_fonts._LIVE_OBJECTS_ATTR, None) is None:
+            walks.append(1)
+        return real(document)
+
+    monkeypatch.setattr(pdf_fonts, "_live_objects", counted)
+    result = read_form_fields(path)
+    by_name = {field["name"]: field for field in result["fields"]}
+    assert len(by_name) == count
+    assert by_name["f7"]["actions"] == {"K": "event.value = 7;"}
+    assert by_name["f199"]["actions"] == {"K": "event.value = 199;"}
+    assert len(walks) == 1
+
+
+def test_a_stream_dictionary_longer_than_the_first_header_read_is_found(tmp_dir):
+    # The data start is looked for in a small first read, then in the whole
+    # window: a long dictionary before `stream` must not fall back to the gap.
+    from engine.pdf_fonts import stored_size_bound
+
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    script = pdf.make_stream(b"event.value = 1;")
+    script["/Note"] = String("n" * 9000)
+    pdf.Root.Script = script
+    pdf.Root.Pad = pdf.make_stream(b"\0" * (3 << 20))
+    path = os.path.join(tmp_dir, "long-dictionary.pdf")
+    pdf.save(path, compress_streams=False, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+    with pikepdf.open(path) as opened:
+        assert stored_size_bound(opened, opened.Root.Script) == len(b"event.value = 1;")
