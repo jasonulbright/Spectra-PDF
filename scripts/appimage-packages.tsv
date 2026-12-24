@@ -89,6 +89,7 @@ libpciaccess	libpciaccess
 libpng	libpng
 libproxy	spdx/LGPL-2.1-or-later.txt
 libpsl	libpsl
+librice	librice,spdx/Apache-2.0.txt
 librsvg	spdx/LGPL-2.1-or-later.txt
 libseccomp	spdx/LGPL-2.1-only.txt
 libsecret	spdx/LGPL-2.1-or-later.txt
