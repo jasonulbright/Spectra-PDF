@@ -141,8 +141,10 @@ if [ ! -x "$AUDIT_PY" ] || [ "$(cat "$AUDIT_VENV/.lock-sha256" 2>/dev/null)" != 
   gate pip-audit-install sh -c '"$1" -m venv "$2" && "$2/Scripts/python.exe" -m pip install --require-hashes --only-binary :all: -r scripts/pip-audit-requirements.txt && printf "%s\n" "$3" > "$2/.lock-sha256"' \
     sh "$R/.venv/Scripts/python.exe" "$AUDIT_VENV" "$AUDIT_LOCK_SHA"
 fi
-gate pip-audit-windows "$AUDIT_PY" -m pip_audit -r scripts/python-requirements.txt --no-deps
-gate pip-audit-linux "$AUDIT_PY" -m pip_audit -r scripts/python-requirements-linux.txt --no-deps --disable-pip
+# CVE-2026-137940 (Pillow ImageMath) has no fixed release; the same one id is
+# ignored here as in ci.yml, and the flag goes when a fixed Pillow is pinned.
+gate pip-audit-windows "$AUDIT_PY" -m pip_audit -r scripts/python-requirements.txt --no-deps --ignore-vuln CVE-2026-137940
+gate pip-audit-linux "$AUDIT_PY" -m pip_audit -r scripts/python-requirements-linux.txt --no-deps --disable-pip --ignore-vuln CVE-2026-137940
 
 # --- CI audit job: the wheels committed under vendor/wheels/ install from the
 #     repository, so the lock audits above cannot see them. Same selection as

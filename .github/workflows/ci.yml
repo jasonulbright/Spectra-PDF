@@ -116,11 +116,15 @@ jobs:
       - name: Install pip-audit
         run: "python -m pip install --require-hashes --only-binary :all: -r scripts/pip-audit-requirements.txt"
 
+      # CVE-2026-137940 (Pillow ImageMath integer division) has no fixed
+      # release: every Pillow up to 13.0.0 is in range. Nothing shipped calls
+      # ImageMath. The one id is ignored in both lock audits until a fixed
+      # Pillow is published; remove the flag in the change that pins it.
       - name: pip audit (bundled engine runtime)
-        run: pip-audit -r scripts/python-requirements.txt --no-deps
+        run: pip-audit -r scripts/python-requirements.txt --no-deps --ignore-vuln CVE-2026-137940
 
       - name: pip audit (Linux engine runtime)
-        run: pip-audit -r scripts/python-requirements-linux.txt --no-deps --disable-pip
+        run: pip-audit -r scripts/python-requirements-linux.txt --no-deps --disable-pip --ignore-vuln CVE-2026-137940
 
       # The wheels committed under vendor/wheels/ are installed from this
       # repository rather than resolved from the lockfile, so the step above
