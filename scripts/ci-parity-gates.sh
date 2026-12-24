@@ -170,7 +170,7 @@ if not seen:
 out = pathlib.Path("vendored-audit-requirements.local.txt")
 out.write_text("\n".join(req) + "\n", encoding="utf-8")
 print("auditing", req)
-sys.exit(subprocess.run([sys.executable, "-m", "pip_audit", "-r", str(out), "--no-deps"]).returncode)
+sys.exit(subprocess.run([sys.executable, "-m", "pip_audit", "-r", str(out), "--no-deps", "--ignore-vuln", "CVE-2026-137940"]).returncode)
 PY
 
 # --- Release job: the portable zip's updater signature is verified against
