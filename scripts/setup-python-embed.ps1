@@ -13,7 +13,7 @@ if ($PythonVersion -notmatch '^\d+\.\d+\.\d+$') {
 }
 # The SHA-256 python.org publishes for the embeddable package of that pin. A
 # pin changed without this value refuses at the download, never ships.
-$ExpectedSha256 = "d012f3aa29cf07436dae8aea1fec0fd195c2612a0b059b1f915ae0afb9ad1f62"
+$ExpectedSha256 = "7a81e95e5d28752c0a22b3eb6511738ce22749c78d58785bcd41678477b1be50"
 $Url = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
 $ZipPath = "$env:TEMP\python-embed.zip"
 $DestDir = "$PSScriptRoot\..\resources\python"
