@@ -89,6 +89,19 @@ const SHELL: Record<ThemeName, [number, number, number]> = {
   'high-contrast': [0x00, 0x00, 0x00],
 };
 
+/** The least-contrasting surface each theme paints accent-colored text on.
+ * The tool strip is a raised surface (#1f1f1f dark, #f9fafb light), closer to
+ * the accent than the shell is: the stock Windows blue lifted for the dark
+ * shell drew the tool lock's outline label at 4.39:1 on the strip, and the
+ * same blue on the light strip at 4.33:1. A color that clears the floor on
+ * the strip clears it on the shell too, so the text is derived against the
+ * strip. */
+const TEXT_SURFACE: Record<ThemeName, [number, number, number]> = {
+  dark: [0x1f, 0x1f, 0x1f],
+  light: [0xf9, 0xfa, 0xfb],
+  'high-contrast': [0x00, 0x00, 0x00],
+};
+
 /** Accent-as-text floor per theme: AA on the ordinary shells, AAA under high
  * contrast — a contrast theme that only reached AA would not be one. */
 const TEXT_RATIO: Record<ThemeName, number> = {
@@ -157,7 +170,11 @@ export function deriveAccentVars(hex: string, theme: ThemeName = 'dark'): Accent
     hover = [clamp(r - away), clamp(g - away), clamp(b - away)];
   }
 
-  const text = liftForShell(rgb, shell, TEXT_RATIO[theme] ?? TEXT_RATIO.dark);
+  const text = liftForShell(
+    rgb,
+    TEXT_SURFACE[theme] ?? TEXT_SURFACE.dark,
+    TEXT_RATIO[theme] ?? TEXT_RATIO.dark,
+  );
 
   return {
     accent: toHex(rgb),

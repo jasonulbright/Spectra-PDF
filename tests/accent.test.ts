@@ -121,6 +121,22 @@ describe('deriveAccentVars per theme', () => {
     );
   });
 
+  it('holds AA for accent-as-text on the raised tool strip, not only the shell', () => {
+    // The stock Windows blue cleared 4.5:1 on each shell and missed it on the
+    // strip: 4.39:1 dark (#1f1f1f) and 4.33:1 light (#f9fafb), where the tool
+    // lock draws its label in this color.
+    const DARK_STRIP: [number, number, number] = [0x1f, 0x1f, 0x1f];
+    const LIGHT_STRIP: [number, number, number] = [0xf9, 0xfa, 0xfb];
+    for (const hex of ['#0078D4', '#00B7C3', '#001F3F', '#FFB900', '#E81123', '#767676']) {
+      const dark = parseRgb(deriveAccentVars(hex, 'dark')!.text);
+      const light = parseRgb(deriveAccentVars(hex, 'light')!.text);
+      expect(ratio(dark, DARK_STRIP)).toBeGreaterThanOrEqual(4.5);
+      expect(ratio(dark, DARK_SHELL)).toBeGreaterThanOrEqual(4.5);
+      expect(ratio(light, LIGHT_STRIP)).toBeGreaterThanOrEqual(4.5);
+      expect(ratio(light, WHITE)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
   it('holds AAA for accent-as-text under high contrast', () => {
     for (const hex of ['#00B7C3', '#0078D4', '#001F3F', '#FFB900']) {
       const hc = deriveAccentVars(hex, 'high-contrast')!;
