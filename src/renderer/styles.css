@@ -4612,15 +4612,24 @@ input:not([type]) {
 /* The `.secondary-toolbar` link in the chain is specificity, not scoping: the
    per-theme `.secondary-tool.active` fills are declared later in this file, so
    the outline has to outrank them rather than merely follow them. */
+/* The fallbacks apply where no system accent is read. They are the stock blue
+   moved until it holds 4.5:1 on the strip itself (#1f1f1f dark, #f9fafb
+   light), which is a raised surface the plain blue does not clear. */
 :root .secondary-toolbar .secondary-tool-lock.active {
   background: transparent;
-  color: var(--accent-text, #0078d4);
-  border-color: var(--accent-text, #0078d4);
-  box-shadow: inset 0 0 0 1px var(--accent-text, #0078d4);
+  color: var(--accent-text, #1e96f2);
+  border-color: var(--accent-text, #1e96f2);
+  box-shadow: inset 0 0 0 1px var(--accent-text, #1e96f2);
 }
 :root .secondary-toolbar .secondary-tool-lock.active:hover {
   background: color-mix(in srgb, var(--accent, #0078d4) 18%, transparent);
-  color: var(--accent-text, #0078d4);
+  color: var(--accent-text, #1e96f2);
+}
+:root[data-theme="light"] .secondary-toolbar .secondary-tool-lock.active,
+:root[data-theme="light"] .secondary-toolbar .secondary-tool-lock.active:hover {
+  color: var(--accent-text, #0069c5);
+  border-color: var(--accent-text, #0069c5);
+  box-shadow: inset 0 0 0 1px var(--accent-text, #0069c5);
 }
 .stamp-preset {
   padding: 1px 7px;
