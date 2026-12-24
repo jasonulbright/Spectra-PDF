@@ -719,6 +719,10 @@ def _emit_segs(out, segs):
             out.append(_op([], "h"))
 
 
+# The most elements <use> references may expand to in one compile.
+MAX_USE_EXPANSION = 100_000
+
+
 class _Compiler:
     """One compile pass. Instructions accumulate per-stream; resources
     (ExtGState / Shading / XObject for opacity groups) accumulate on the
@@ -731,6 +735,10 @@ class _Compiler:
         self.ids = {}
         self.counter = 0
         self.use_stack: list[str] = []
+        # Elements compiled as copies through <use>. The cycle check alone does
+        # not bound this: ten nested levels of ten references each is a short
+        # file that expands to ten billion elements.
+        self.use_expanded = 0
         for elem in root.iter():
             el_id = elem.get("id")
             if el_id and el_id not in self.ids:
@@ -957,6 +965,12 @@ class _Compiler:
             self.compile_element(child, out, resources, inherited)
 
     def compile_element(self, elem, out, resources, inherited):
+        if self.use_stack:
+            self.use_expanded += 1
+            if self.use_expanded > MAX_USE_EXPANSION:
+                raise SvgUnsupported(
+                    f"use references expand to more than {MAX_USE_EXPANSION} elements"
+                )
         tag = _local(elem.tag)
         if tag in IGNORED or tag == "style":
             return

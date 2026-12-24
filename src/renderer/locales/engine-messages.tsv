@@ -29,6 +29,7 @@ acroform.regeneratedFileSPage	exact	acroform,widget_faces	The regenerated file's
 annotations.commentAnnotationSubtype	pattern	annotations	not a comment annotation subtype: {{v0}}
 attachments.attachmentNamed	pattern	attachments	no attachment named {{name}}
 attachments.attachmentNamedAlreadyExists	pattern	attachments	an attachment named {{attach_name}} already exists
+attachments.embeddedFileTooLarge	exact	attachments	The embedded file is too large to extract.
 attachments.sourceFileFound	pattern	attachments,portfolio	source file not found: {{source}}
 autotag.documentAlreadyTaggedRefine	exact	autotag	This document is already tagged. Refine its tags in the Tags panel instead of re-tagging automatically.
 autotag.nothingTaggableFoundDocument	exact	autotag	Nothing taggable found — the document has no text blocks or images to build a structure from.
@@ -693,6 +694,7 @@ sanitize.chooseLeastOneCategory	exact	sanitize	Choose at least one category to r
 sanitize.documentContainsXmlForm	exact	sanitize	This document contains an XML form (XFA). Removing its fields would leave the XFA packet describing a form the document no longer has, so form_fields cannot be sanitized here. Flatten the form with another tool first.
 sanitize.formFieldsModeMust	exact	sanitize	form_fields_mode must be 'remove' or 'flatten'.
 sanitize.reportedNeverRemovedTake	pattern	sanitize	{{name}} is reported and never removed — take it out of the selection.
+sanitize.sanitizingDidRemoveAll	pattern	sanitize	Sanitizing did not remove all {{category}} from this document, so the result was not saved.
 sanitize.unknownCategoryCategories	pattern	sanitize	Unknown category {{name}}. The categories are: {{v1}}.
 sanitize_content.sanitizeCannotRemoveText	exact	sanitize_content	Sanitize cannot remove text that defines a clipping path because doing so could change visible page content.
 sealed_edit.editLeavesDocumentPages	exact	sealed_edit	the edit leaves the document with no pages, so it was not written

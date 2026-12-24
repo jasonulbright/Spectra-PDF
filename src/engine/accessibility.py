@@ -51,6 +51,7 @@ import xml.etree.ElementTree as ElementTree
 
 import pikepdf
 from engine.credentials import open_pdf
+from engine.document_js import script_stream_text
 
 from engine import struct_audit, struct_nesting
 from engine.contrast import page_contrast
@@ -821,7 +822,14 @@ def _script_sites(pdf, annot_entries: list) -> tuple:
             return ""
         try:
             if isinstance(js, pikepdf.Stream):
-                return bytes(js.read_bytes()).decode("utf-8", "replace")
+                # Bounded the way the script editor reads it: a stream past
+                # the script limit, or one that will not decode, is a gap
+                # rather than one decode of whatever its filters produce.
+                text = script_stream_text(js, pdf)
+                if text is None:
+                    unread.append({"reason": "a script stream is too large or does not decode"})
+                    return ""
+                return text
             return str(js)
         except Exception as exc:
             unread.append({"reason": str(exc)})

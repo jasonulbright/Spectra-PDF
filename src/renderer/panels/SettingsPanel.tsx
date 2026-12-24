@@ -12,12 +12,13 @@ import {
   type VirtualPrinterStatus,
 } from '../lib/tauri-bridge';
 import { contractCall, explorerMenuView } from '../lib/shell-action';
-import { gsBlocked, gsOriginKey, gsStateKey, refreshGsCapability } from '../lib/gs-capability';
+import { GS_NOT_GHOSTSCRIPT_NAME, gsBlocked, gsOriginKey, gsStateKey, refreshGsCapability } from '../lib/gs-capability';
 import { GsRequiredNotice } from '../components/GsRequiredNotice';
 import { useGsCapability } from '../hooks/useGsCapability';
 import { useAudiverisStatus } from '../hooks/useAudiverisStatus';
 import {
   AUDIVERIS_MINIMUM_VERSION,
+  AUDIVERIS_NOT_AUDIVERIS_NAME,
   audiverisOriginKey,
   audiverisReady,
   audiverisStateKey,
@@ -322,7 +323,9 @@ function GhostscriptSection(): React.ReactElement {
         )}
         {!shown.available && shown.detail !== '' && (
           <span className="text-xs text-neutral-500 break-all">
-            {tChrome('panel.settings.gsDetail', { detail: shown.detail })}
+            {shown.detail === GS_NOT_GHOSTSCRIPT_NAME
+              ? tChrome('panel.settings.gsNotGhostscriptName')
+              : tChrome('panel.settings.gsDetail', { detail: shown.detail })}
           </span>
         )}
       </div>
@@ -467,7 +470,9 @@ function AudiverisSection(): React.ReactElement {
         )}
         {!ready && status.detail && (
           <span className="text-xs text-neutral-500 break-all" data-testid="pref-audiveris-detail">
-            {tChrome('panel.settings.audiverisDetail', { detail: status.detail })}
+            {status.detail === AUDIVERIS_NOT_AUDIVERIS_NAME
+              ? tChrome('panel.settings.audiverisNotAudiverisName')
+              : tChrome('panel.settings.audiverisDetail', { detail: status.detail })}
           </span>
         )}
         {ready && (

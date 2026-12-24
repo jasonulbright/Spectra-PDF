@@ -43,6 +43,7 @@ from engine.default_fonts import release_form
 from engine.afscript import recognize
 from engine.content_walk import IDENTITY, as_matrix, bbox_of_corners_under_matrix
 from engine.document_js import decode_js
+from engine.pdf_fonts import decoded_within
 from engine.fieldmdp import lock_of_field_dict, locked_fields
 from engine.inplace import is_same_file, staged_write, write_bytes_staged
 from engine.pdf_metrics import (
@@ -95,6 +96,10 @@ def _has_xfa(pdf: pikepdf.Pdf) -> bool:
     return acro is not None and "/XFA" in acro
 
 
+# The largest XFA datasets packet the form reader decodes.
+MAX_DATASETS_BYTES = 64 * 1024 * 1024
+
+
 def _open_datasets(pdf: pikepdf.Pdf):
     """(the stream carrying the datasets packet, its parsed form), or (None, None).
 
@@ -105,6 +110,10 @@ def _open_datasets(pdf: pikepdf.Pdf):
     if stream is None:
         return None, None
     try:
+        # A packet whose decoded size cannot be bounded is reported as
+        # unreadable rather than inflated into memory.
+        if decoded_within(stream, MAX_DATASETS_BYTES, pdf) is not True:
+            return stream, None
         return stream, xfa_datasets.DatasetsPacket(stream.read_bytes())
     except Exception:
         return stream, None
@@ -516,6 +525,25 @@ def _checkbox_export(field: _Field) -> str | None:
     return None
 
 
+def _field_default_text(field: _Field) -> str | None:
+    """The field's ``/DV`` as text, when it is a text string. The properties
+    editor shows a default value as one line of text, and it rewrites the whole
+    value half on apply, so it must read back the default it would otherwise
+    clear. ``/DV`` is inheritable, so it is read through the field's own
+    resolution. An array or a name (a list box, a check box) has no text form
+    in that editor, so it is not reported."""
+    try:
+        value = field.attr("/DV")
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not isinstance(value, pikepdf.String):
+        return None
+    try:
+        return str(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _field_description(field: _Field) -> str:
     """The field's ``/TU``. Read off the field's OWN dictionary: `/TU` is not
     among the inheritable field attributes, so a parent's description does not
@@ -679,7 +707,7 @@ _TRIGGERS = {"/K": "K", "/V": "V", "/C": "C", "/F": "F"}
 _REPORTED_TRIGGERS = {**_TRIGGERS, "/Fo": "Fo", "/Bl": "Bl"}
 
 
-def _field_action_sources(field: _Field, triggers: dict | None = None) -> dict:
+def _field_action_sources(field: _Field, triggers: dict | None = None, pdf=None) -> dict:
     """{trigger: raw /JS text} for the field's `/AA`. An action whose `/S` is
     not `/JavaScript` carries no script and is not one."""
     aa = field.obj.get("/AA")
@@ -695,13 +723,13 @@ def _field_action_sources(field: _Field, triggers: dict | None = None) -> dict:
                 continue
         except Exception:
             continue
-        js = decode_js(action)
+        js = decode_js(action, pdf)
         if js is not None:
             out[trigger] = js
     return out
 
 
-def _field_scripts(field: _Field) -> tuple[dict, list[str]]:
+def _field_scripts(field: _Field, pdf=None) -> tuple[dict, list[str]]:
     """({trigger: recognized script}, [triggers this app does not run]).
 
     A script the recognizer does not accept keeps its `/JS` bytes untouched
@@ -709,7 +737,7 @@ def _field_scripts(field: _Field) -> tuple[dict, list[str]]:
     """
     scripts: dict = {}
     not_run: list[str] = []
-    for trigger, js in _field_action_sources(field).items():
+    for trigger, js in _field_action_sources(field, pdf=pdf).items():
         script = recognize(js)
         if script is None or afcalc.unrunnable(script):
             not_run.append(trigger)
@@ -807,6 +835,10 @@ def read_form_fields(file: str) -> dict:
                     entry["export_value"] = _state_label(export)
             if ftype in ("radio", "dropdown", "optionlist"):
                 entry["options"] = options
+            if ftype in ("text", "dropdown", "optionlist"):
+                default_text = _field_default_text(field)
+                if default_text is not None:
+                    entry["default_value"] = default_text
             if ftype == "signature":
                 # The overlay badges a signed vs empty signature field.
                 entry["filled"] = field.attr("/V") is not None
@@ -824,10 +856,10 @@ def read_form_fields(file: str) -> dict:
             # against tests/fixtures/af-corpus.json. `scripts_not_run` is this
             # side's verdict, so a panel can report the refusal by name without
             # re-deriving it.
-            sources = _field_action_sources(field, _REPORTED_TRIGGERS)
+            sources = _field_action_sources(field, _REPORTED_TRIGGERS, pdf)
             if sources:
                 entry["actions"] = sources
-                _, not_run = _field_scripts(field)
+                _, not_run = _field_scripts(field, pdf)
                 if not_run:
                     entry["scripts_not_run"] = not_run
             if field.name in calculated:
@@ -2608,7 +2640,7 @@ def fill_form_fields(
         scripts_by_name: dict = {}
         scripts_not_run: list[str] = []
         for name, field in fields.items():
-            entry, not_run = _field_scripts(field)
+            entry, not_run = _field_scripts(field, pdf)
             if entry:
                 scripts_by_name[name] = entry
             if not_run:

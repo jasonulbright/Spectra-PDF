@@ -293,7 +293,7 @@ def _existing_calculations(pdf: pikepdf.Pdf) -> tuple[list, dict]:
         action = aa.get("/C")
         if action is None or not isinstance(action, Dictionary):
             continue
-        js = decode_js(action)
+        js = decode_js(action, pdf)
         if js is not None:
             inputs[name] = afemit.script_inputs(js)
     return order, inputs

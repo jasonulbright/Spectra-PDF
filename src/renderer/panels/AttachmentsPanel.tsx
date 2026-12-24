@@ -10,6 +10,7 @@ import { StatusBar } from '../components/StatusBar';
 import { useTranslation } from 'react-i18next';
 import { tChrome } from '../i18n';
 import { formatBytes } from '../lib/format-bytes';
+import { attachmentSaveName } from '../lib/output-names';
 
 interface Attachment {
   name: string;
@@ -80,7 +81,7 @@ export function AttachmentsPanel(): React.ReactElement {
   const handleExtract = useCallback(
     async (name: string) => {
       if (!activeFile) return;
-      const output = await saveFile(name);
+      const output = await saveFile(attachmentSaveName(name));
       if (!output) return;
       setBusy(true);
       setStatus(tChrome('panel.attach.extracting'));

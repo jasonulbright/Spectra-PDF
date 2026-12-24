@@ -85,6 +85,10 @@ export interface FormField {
   // The document's /CO names this field, so its value is computed rather
   // than typed.
   calculated?: boolean;
+  // The field's /DV as text, when it is a text string. The properties editor
+  // seeds its default value from this, so an apply of the value half does not
+  // clear a default the document already has.
+  defaultValue?: string;
   // Whether this field can be filled: a supported input kind and not read-only.
   // buttons/signatures are always false; so are read-only fields of any kind.
   editable: boolean;
@@ -166,6 +170,7 @@ interface EngineField {
   scripts_not_run?: string[];
   calculated?: boolean;
   value_from_xfa?: boolean;
+  default_value?: string;
 }
 
 /** The engine's lock read, narrowed to the wire vocabulary. An action this
@@ -258,6 +263,7 @@ export function mapEngineField(ef: EngineField): FormField | null {
     ...(actions ? { actions } : {}),
     ...(Object.keys(fieldActions).length > 0 ? { fieldActions } : {}),
     ...(ef.scripts_not_run?.length ? { scriptsNotRun: [...ef.scripts_not_run] } : {}),
+    ...(typeof ef.default_value === 'string' ? { defaultValue: ef.default_value } : {}),
     ...(ef.calculated ? { calculated: true } : {}),
     ...(ef.value_from_xfa ? { valueFromXFA: true } : {}),
     editable: EDITABLE_TYPES.has(type) && !readOnly,

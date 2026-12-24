@@ -35,3 +35,30 @@ export function suffixedOutputName(
   const base = fileBaseName((sourceName ?? '').trim());
   return base ? `${base}_${suffix}.${ext}` : `${suffix}.${ext}`;
 }
+
+// Controls, invisible format characters (the bidirectional overrides and
+// isolates among them, which can make `exe.txt` draw as `txt.exe`) and line
+// or paragraph separators. The zero-width non-joiner and joiner (U+200C,
+// U+200D) stay: Persian and the Indic scripts spell words with them, and they
+// reorder nothing.
+const HIDDEN_CHARACTERS = /(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+/**
+ * The name a save dialog opens on for a file that came out of a PDF — an
+ * attachment or a portfolio member. The document supplies that name, so it may
+ * carry folders (`..\..\Startup\x.bat`), a drive (`C:x`), a leading dot that
+ * hides the file or walks up a folder, or characters that make the name read
+ * as something else. Only a plain file name in the folder the user picks is
+ * proposed. The name the engine extracts by is unchanged.
+ */
+export function attachmentSaveName(name: string): string {
+  const visible = name.replace(HIDDEN_CHARACTERS, '');
+  const last = visible.split(/[\\/]/).pop() ?? '';
+  const plain = last
+    .replace(/^[A-Za-z]:/, '')
+    // Windows drops trailing dots and spaces itself; a leading run would
+    // hide the file or name a parent folder.
+    .replace(/^[\s.]+/, '')
+    .replace(/[\s.]+$/, '');
+  return plain || 'attachment';
+}

@@ -30,6 +30,10 @@ export const GS_NOT_CONFIGURED = 'not-configured';
 export const GS_NOT_EXECUTABLE = 'not-executable';
 export const GS_PROBE_FAILED = 'probe-failed';
 export const GS_VERSION_BELOW_MINIMUM = 'version-below-minimum';
+/** The detail Rust and the engine give when an explicit path does not name
+ * Ghostscript. It is English for the command line; the panel shows its own
+ * translated line in its place. */
+export const GS_NOT_GHOSTSCRIPT_NAME = 'this program name is not a Ghostscript name';
 /** No probe has landed yet this session — not a refusal. */
 export const GS_UNRESOLVED = 'unresolved';
 
